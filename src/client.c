@@ -9,6 +9,7 @@
 #include "protocol.h"
 
 #include <arpa/inet.h>
+#include <netinet/in.h>
 #include <errno.h>
 #include <netdb.h>
 #include <poll.h>
@@ -46,8 +47,14 @@ static void on_signal(int sig) {
 
 static void usage(const char *argv0) {
     fprintf(stderr,
-        "Usage: %s -s server [-p port] -n name -r room [-i heartbeat] [-C]\n"
-        "  -s host       server hostname or IP\n"
+        "Usage:\n"
+        "  Relay mode:     %s -s server [-p port] -n name -r room [-i heartbeat] [-C]\n"
+        "  Multicast LAN:  %s -L [-g group] [-p port] -n name -r room [-i heartbeat] [-C]\n"
+        "\n"
+        "Options:\n"
+        "  -s host       VPS relay server hostname or IP\n"
+        "  -L            serverless IPv4 multicast LAN mode\n"
+        "  -g group      multicast group, default 239.192.42.42\n"
         "  -p port       UDP port, default %s\n"
         "  -n name       local nickname, max %d bytes\n"
         "  -r room       room name, max %d bytes\n"
@@ -57,10 +64,10 @@ static void usage(const char *argv0) {
         "\n"
         "Interactive commands:\n"
         "  text              send room message\n"
-        "  /msg NAME text    send direct message\n"
-        "  /who              ask server for visible names in room\n"
+        "  /msg NAME text    send direct message; in multicast this is UI-filtered, not private\n"
+        "  /who              list visible names; server query in relay mode, local cache in multicast mode\n"
         "  /quit             exit\n",
-        argv0, UTXT_DEFAULT_PORT, UTXT_MAX_NAME, UTXT_MAX_ROOM, UTXT_DEFAULT_HEARTBEAT_SEC);
+        argv0, argv0, UTXT_DEFAULT_PORT, UTXT_MAX_NAME, UTXT_MAX_ROOM, UTXT_DEFAULT_HEARTBEAT_SEC);
 }
 
 static int connect_udp(const char *host, const char *port) {
@@ -87,15 +94,133 @@ static int connect_udp(const char *host, const char *port) {
     return fd;
 }
 
+#define UTXT_DEFAULT_MCAST_GROUP "239.192.42.42"
+
+struct client_transport {
+    int fd;
+    int multicast;
+    struct sockaddr_storage dst;
+    socklen_t dst_len;
+};
+
+static struct client_transport g_transport;
+static int g_multicast_mode = 0;
+static uint64_t g_local_session = 0;
+static const char *g_local_name = NULL;
+static const char *g_local_room = NULL;
+
+static int create_multicast_udp(const char *group, const char *port, struct client_transport *tr) {
+    if (!group || !port || !tr) return -1;
+
+    struct in_addr group_addr;
+    if (inet_pton(AF_INET, group, &group_addr) != 1) {
+        fprintf(stderr, "invalid IPv4 multicast group: %s\n", group);
+        return -1;
+    }
+    if (!IN_MULTICAST(ntohl(group_addr.s_addr))) {
+        fprintf(stderr, "%s is not an IPv4 multicast address\n", group);
+        return -1;
+    }
+
+    long port_l = strtol(port, NULL, 10);
+    if (port_l <= 0 || port_l > 65535) {
+        fprintf(stderr, "invalid UDP port: %s\n", port);
+        return -1;
+    }
+
+    int fd = socket(AF_INET, SOCK_DGRAM, 0);
+    if (fd < 0) return -1;
+
+    int yes = 1;
+    if (setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes)) != 0) {
+        perror("setsockopt SO_REUSEADDR");
+        close(fd);
+        return -1;
+    }
+#ifdef SO_REUSEPORT
+    (void)setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &yes, sizeof(yes));
+#endif
+
+    struct sockaddr_in bind_addr;
+    memset(&bind_addr, 0, sizeof(bind_addr));
+    bind_addr.sin_family = AF_INET;
+    bind_addr.sin_addr.s_addr = htonl(INADDR_ANY);
+    bind_addr.sin_port = htons((uint16_t)port_l);
+
+    if (bind(fd, (struct sockaddr *)&bind_addr, sizeof(bind_addr)) != 0) {
+        perror("bind multicast port");
+        close(fd);
+        return -1;
+    }
+
+    struct ip_mreq mreq;
+    memset(&mreq, 0, sizeof(mreq));
+    mreq.imr_multiaddr = group_addr;
+    mreq.imr_interface.s_addr = htonl(INADDR_ANY);
+    if (setsockopt(fd, IPPROTO_IP, IP_ADD_MEMBERSHIP, &mreq, sizeof(mreq)) != 0) {
+        perror("setsockopt IP_ADD_MEMBERSHIP");
+        close(fd);
+        return -1;
+    }
+
+    unsigned char ttl = 1;
+    if (setsockopt(fd, IPPROTO_IP, IP_MULTICAST_TTL, &ttl, sizeof(ttl)) != 0) {
+        perror("setsockopt IP_MULTICAST_TTL");
+        close(fd);
+        return -1;
+    }
+
+    /*
+     * Keep loopback enabled. This makes same-host testing work; received
+     * packets with our own session id are ignored by the client receive path.
+     */
+    unsigned char loop = 1;
+    (void)setsockopt(fd, IPPROTO_IP, IP_MULTICAST_LOOP, &loop, sizeof(loop));
+
+    struct sockaddr_in dst;
+    memset(&dst, 0, sizeof(dst));
+    dst.sin_family = AF_INET;
+    dst.sin_addr = group_addr;
+    dst.sin_port = htons((uint16_t)port_l);
+
+    memset(tr, 0, sizeof(*tr));
+    tr->fd = fd;
+    tr->multicast = 1;
+    memcpy(&tr->dst, &dst, sizeof(dst));
+    tr->dst_len = sizeof(dst);
+    return 0;
+}
+
+static int create_relay_udp(const char *host, const char *port, struct client_transport *tr) {
+    int fd = connect_udp(host, port);
+    if (fd < 0) return -1;
+    memset(tr, 0, sizeof(*tr));
+    tr->fd = fd;
+    tr->multicast = 0;
+    tr->dst_len = 0;
+    return 0;
+}
+
+static int transport_send(struct client_transport *tr, const uint8_t *buf, size_t len) {
+    ssize_t n;
+    if (tr->multicast) {
+        n = sendto(tr->fd, buf, len, 0, (struct sockaddr *)&tr->dst, tr->dst_len);
+    } else {
+        n = send(tr->fd, buf, len, 0);
+    }
+    return n == (ssize_t)len ? 0 : -1;
+}
+
+
 static int send_packet(int fd, uint8_t type, uint32_t *seq, uint64_t session,
                        const char *room, const char *name, const char *target, const char *body) {
+    (void)fd;
     struct utxt_packet pkt;
     utxt_packet_init(&pkt, type, (*seq)++, session, room, name, target ? target : "", body ? body : "");
     uint8_t buf[UTXT_MAX_PACKET];
     size_t len = 0;
     if (utxt_build_packet(buf, sizeof(buf), &pkt, &len) != 0) return -1;
-    ssize_t n = send(fd, buf, len, 0);
-    return n == (ssize_t)len ? 0 : -1;
+    return transport_send(&g_transport, buf, len);
 }
 
 static void trim_newline(char *s) {
@@ -158,6 +283,20 @@ static int recv_packet(int fd, struct utxt_packet *pkt, char *err, size_t errlen
     return utxt_parse_packet(buf, (size_t)n, pkt, err, errlen);
 }
 
+static int packet_is_for_local_client(const struct utxt_packet *pkt) {
+    if (!g_multicast_mode) return 1;
+
+    if (pkt->session == g_local_session) return 0;
+    if (g_local_room && pkt->room[0] && strcmp(pkt->room, g_local_room) != 0) return 0;
+
+    if (pkt->type == UTXT_PKT_DIRECT_MSG) {
+        if (!g_local_name || strcmp(pkt->target, g_local_name) != 0) return 0;
+    }
+
+    return 1;
+}
+
+
 static void plain_handle_rx(int fd) {
     struct utxt_packet pkt;
     char err[128];
@@ -165,6 +304,7 @@ static void plain_handle_rx(int fd) {
         fprintf(stderr, "received invalid packet: %s\n", err);
         return;
     }
+    if (!packet_is_for_local_client(&pkt)) return;
 
     switch (pkt.type) {
     case UTXT_PKT_ROOM_MSG:
@@ -175,6 +315,14 @@ static void plain_handle_rx(int fd) {
         break;
     case UTXT_PKT_WHO_REPLY:
         printf("[who %s] %s\n", pkt.room, pkt.body_len ? pkt.body : "no peers visible");
+        break;
+    case UTXT_PKT_HELLO:
+        if (g_multicast_mode) printf("[join] %s\n", pkt.name);
+        break;
+    case UTXT_PKT_BYE:
+        if (g_multicast_mode) printf("[leave] %s\n", pkt.name);
+        break;
+    case UTXT_PKT_HEARTBEAT:
         break;
     case UTXT_PKT_ERROR:
         fprintf(stderr, "[server error] %s\n", pkt.body);
@@ -195,7 +343,22 @@ static void plain_handle_stdin(int fd, uint32_t *seq, uint64_t session, const ch
     trim_newline(line);
     char errmsg[128];
     int rc = parse_command_and_send(fd, seq, session, room, name, line, errmsg, sizeof(errmsg));
-    if (rc < 0) fprintf(stderr, "%s\n", errmsg[0] ? errmsg : "command failed");
+    if (rc < 0) {
+        fprintf(stderr, "%s\n", errmsg[0] ? errmsg : "command failed");
+    } else if (g_multicast_mode && rc == 1) {
+        char *target = line + 5;
+        while (*target == ' ') target++;
+        char *body = strchr(target, ' ');
+        if (body) {
+            *body++ = '\0';
+            while (*body == ' ') body++;
+            printf("[dm -> %s] %s: %s\n", target, name, body);
+            fflush(stdout);
+        }
+    } else if (g_multicast_mode && rc == 2) {
+        printf("[%s] %s: %s\n", room, name, line);
+        fflush(stdout);
+    }
 }
 
 static int run_plain_client(int fd, uint32_t *seq, uint64_t session,
@@ -259,6 +422,7 @@ struct tui_state {
     int chat_start;
     int chat_count;
     char users[USERS_MAX][USER_NAME_MAX];
+    time_t user_seen[USERS_MAX];
     int user_count;
     wchar_t input_w[INPUT_MAX + 1];
     size_t input_len;      /* number of wide characters */
@@ -284,6 +448,50 @@ static void tui_add_line(struct tui_state *t, int is_system, int is_direct, cons
     vsnprintf(t->chat[idx].text, sizeof(t->chat[idx].text), fmt, ap);
     va_end(ap);
 }
+
+static int tui_find_user(struct tui_state *t, const char *name) {
+    if (!name || !*name) return -1;
+    for (int i = 0; i < t->user_count; i++) {
+        if (strcmp(t->users[i], name) == 0) return i;
+    }
+    return -1;
+}
+
+static void tui_add_or_touch_user(struct tui_state *t, const char *name) {
+    if (!name || !*name) return;
+    int idx = tui_find_user(t, name);
+    if (idx < 0) {
+        if (t->user_count >= USERS_MAX) return;
+        idx = t->user_count++;
+        snprintf(t->users[idx], sizeof(t->users[idx]), "%s", name);
+    }
+    t->user_seen[idx] = time(NULL);
+}
+
+static void tui_remove_user(struct tui_state *t, const char *name) {
+    int idx = tui_find_user(t, name);
+    if (idx < 0) return;
+    for (int i = idx; i + 1 < t->user_count; i++) {
+        snprintf(t->users[i], sizeof(t->users[i]), "%s", t->users[i + 1]);
+        t->user_seen[i] = t->user_seen[i + 1];
+    }
+    t->user_count--;
+}
+
+static void tui_expire_users(struct tui_state *t, int heartbeat) {
+    if (!g_multicast_mode) return;
+    time_t now = time(NULL);
+    int timeout = heartbeat * 4;
+    if (timeout < 60) timeout = 60;
+    for (int i = 0; i < t->user_count; ) {
+        if (strcmp(t->users[i], t->name) != 0 && t->user_seen[i] > 0 && now - t->user_seen[i] > timeout) {
+            tui_remove_user(t, t->users[i]);
+        } else {
+            i++;
+        }
+    }
+}
+
 
 static void tui_destroy_windows(struct tui_state *t) {
     if (t->chat_win) { delwin(t->chat_win); t->chat_win = NULL; }
@@ -407,6 +615,7 @@ static void tui_update_users_from_body(struct tui_state *t, const char *body) {
     char *save = NULL;
     for (char *tok = strtok_r(tmp, " \t\r\n", &save); tok && t->user_count < USERS_MAX; tok = strtok_r(NULL, " \t\r\n", &save)) {
         snprintf(t->users[t->user_count], sizeof(t->users[t->user_count]), "%s", tok);
+        t->user_seen[t->user_count] = time(NULL);
         t->user_count++;
     }
 }
@@ -418,6 +627,7 @@ static void tui_handle_rx(struct tui_state *t, int fd) {
         tui_add_line(t, 1, 0, "* invalid packet: %s", err);
         return;
     }
+    if (!packet_is_for_local_client(&pkt)) return;
 
     switch (pkt.type) {
     case UTXT_PKT_ROOM_MSG:
@@ -428,6 +638,24 @@ static void tui_handle_rx(struct tui_state *t, int fd) {
         break;
     case UTXT_PKT_WHO_REPLY:
         tui_update_users_from_body(t, pkt.body);
+        break;
+    case UTXT_PKT_HELLO:
+        if (g_multicast_mode) {
+            tui_add_or_touch_user(t, pkt.name);
+            tui_add_line(t, 1, 0, "* %s joined", pkt.name);
+        }
+        break;
+    case UTXT_PKT_HEARTBEAT:
+        if (g_multicast_mode) tui_add_or_touch_user(t, pkt.name);
+        break;
+    case UTXT_PKT_BYE:
+        if (g_multicast_mode) {
+            tui_remove_user(t, pkt.name);
+            tui_add_line(t, 1, 0, "* %s left", pkt.name);
+        }
+        break;
+    case UTXT_PKT_WHO:
+        if (g_multicast_mode) tui_add_or_touch_user(t, pkt.name);
         break;
     case UTXT_PKT_ERROR:
         tui_add_line(t, 1, 0, "* server error: %s", pkt.body);
@@ -560,8 +788,11 @@ static void tui_handle_wch(struct tui_state *t, wint_t wch, int is_keycode,
             tui_redraw(t);
             break;
         case KEY_F(5):
-            if (send_packet(fd, UTXT_PKT_WHO, seq, session, t->room, t->name, "", "") != 0)
+            if (g_multicast_mode) {
+                tui_expire_users(t, UTXT_DEFAULT_HEARTBEAT_SEC);
+            } else if (send_packet(fd, UTXT_PKT_WHO, seq, session, t->room, t->name, "", "") != 0) {
                 tui_add_line(t, 1, 0, "* send /who failed: %s", strerror(errno));
+            }
             break;
         default:
             break;
@@ -624,12 +855,13 @@ static int run_curses_client(int fd, uint32_t *seq, uint64_t session,
     }
 
     snprintf(t.users[0], sizeof(t.users[0]), "%s", name);
+    t.user_seen[0] = time(NULL);
     t.user_count = 1;
-    tui_add_line(&t, 1, 0, "* connected as %s in room %s", name, room);
+    tui_add_line(&t, 1, 0, g_multicast_mode ? "* multicast LAN mode as %s in room %s" : "* connected as %s in room %s", name, room);
     tui_add_line(&t, 1, 0, "* commands: /msg NAME text, /who, /quit. F5 refreshes users. Esc exits.");
     tui_redraw(&t);
 
-    send_packet(fd, UTXT_PKT_WHO, seq, session, room, name, "", "");
+    if (!g_multicast_mode) send_packet(fd, UTXT_PKT_WHO, seq, session, room, name, "", "");
     time_t now = time(NULL);
     time_t next_hb = now + heartbeat;
     time_t next_who = now + WHO_INTERVAL_SEC;
@@ -670,8 +902,11 @@ static int run_curses_client(int fd, uint32_t *seq, uint64_t session,
             next_hb = now + heartbeat;
         }
         if (now >= next_who) {
-            if (send_packet(fd, UTXT_PKT_WHO, seq, session, room, name, "", "") != 0)
+            if (g_multicast_mode) {
+                tui_expire_users(&t, heartbeat);
+            } else if (send_packet(fd, UTXT_PKT_WHO, seq, session, room, name, "", "") != 0) {
                 tui_add_line(&t, 1, 0, "* who refresh failed: %s", strerror(errno));
+            }
             next_who = now + WHO_INTERVAL_SEC;
         }
 
@@ -698,17 +933,23 @@ static int run_curses_client(int fd, uint32_t *seq, uint64_t session,
 
 int main(int argc, char **argv) {
     const char *host = NULL;
+    const char *group = UTXT_DEFAULT_MCAST_GROUP;
     const char *port = UTXT_DEFAULT_PORT;
     const char *name = NULL;
     const char *room = NULL;
     int heartbeat = UTXT_DEFAULT_HEARTBEAT_SEC;
     int use_curses = 0;
+    int use_multicast = 0;
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--curses") == 0 || strcmp(argv[i], "-C") == 0) {
             use_curses = 1;
+        } else if (strcmp(argv[i], "-L") == 0 || strcmp(argv[i], "--multicast") == 0) {
+            use_multicast = 1;
         } else if (strcmp(argv[i], "-s") == 0 && i + 1 < argc) {
             host = argv[++i];
+        } else if (strcmp(argv[i], "-g") == 0 && i + 1 < argc) {
+            group = argv[++i];
         } else if (strcmp(argv[i], "-p") == 0 && i + 1 < argc) {
             port = argv[++i];
         } else if (strcmp(argv[i], "-n") == 0 && i + 1 < argc) {
@@ -726,18 +967,28 @@ int main(int argc, char **argv) {
         }
     }
 
-    if (!host || !name || !room || heartbeat <= 0 || strlen(name) > UTXT_MAX_NAME || strlen(room) > UTXT_MAX_ROOM) {
+    if ((!use_multicast && !host) || (use_multicast && host) ||
+        !name || !room || heartbeat <= 0 ||
+        strlen(name) > UTXT_MAX_NAME || strlen(room) > UTXT_MAX_ROOM) {
         usage(argv[0]);
         return 1;
     }
 
-    int fd = connect_udp(host, port);
-    if (fd < 0) { perror("connect_udp"); return 1; }
+    if (use_multicast) {
+        if (create_multicast_udp(group, port, &g_transport) != 0) return 1;
+    } else {
+        if (create_relay_udp(host, port, &g_transport) != 0) { perror("connect_udp"); return 1; }
+    }
+    int fd = g_transport.fd;
+    g_multicast_mode = use_multicast;
+    g_local_name = name;
+    g_local_room = room;
 
     signal(SIGINT, on_signal);
     signal(SIGTERM, on_signal);
 
     uint64_t session = utxt_random_u64();
+    g_local_session = session;
     uint32_t seq = 1;
 
     if (send_packet(fd, UTXT_PKT_HELLO, &seq, session, room, name, "", "") != 0) {
@@ -748,9 +999,9 @@ int main(int argc, char **argv) {
 
     int rc;
     if (use_curses)
-        rc = run_curses_client(fd, &seq, session, host, port, room, name, heartbeat);
+        rc = run_curses_client(fd, &seq, session, use_multicast ? group : host, port, room, name, heartbeat);
     else
-        rc = run_plain_client(fd, &seq, session, host, port, room, name, heartbeat);
+        rc = run_plain_client(fd, &seq, session, use_multicast ? group : host, port, room, name, heartbeat);
 
     close(fd);
     return rc;
