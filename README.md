@@ -1,147 +1,102 @@
 # utxtrelay
 
-`utxtrelay` is a tiny UDP text relay prototype inspired by UDP push-to-talk NAT return-channel behavior.
+Small UDP text relay inspired by a push-to-talk UDP return-channel model.
 
-It has two binaries:
-
-- `utxtrelay-server`: UDP listener/relay for a VPS
-- `utxtrelay-client`: interactive terminal client
-
-The server keeps only short-lived in-memory endpoint state:
-
-- room
-- nickname
-- random session id
-- last seen source IP/UDP port
-- last seen timestamp
-
-It does not store history, accounts, messages, or persistent identity data.
-
-## Security model
-
-This prototype intentionally has **no encryption** and no strong authentication.
-
-Anyone who can observe traffic or operate the relay can read message contents. The server also has to see UDP source addresses and ports to relay packets.
-
-This is suitable only as a minimal transport prototype.
+The VPS server keeps only short-lived in-memory peer endpoint mappings. It does
+not store message history or maintain accounts. Messages are not encrypted.
 
 ## Build
+
+Plain client and server, no external dependencies beyond POSIX sockets:
 
 ```sh
 make
 ```
 
-This produces:
+Build the same client binary with ncurses UI support:
 
 ```sh
-./utxtrelay-server
-./utxtrelay-client
+make clean
+make WITH_CURSES=1
+# or: make curses
 ```
 
-Install optionally:
+The ncurses build links with `-lncurses`. On Debian/Ubuntu you may need:
 
 ```sh
-sudo make install
+sudo apt install libncurses-dev
 ```
 
-## Run locally
-
-Terminal 1:
+## Server
 
 ```sh
-./utxtrelay-server -l 127.0.0.1 -p 5555 -v
+./utxtrelay-server -l 0.0.0.0 -p 5555 -v
 ```
 
-Terminal 2:
-
-```sh
-./utxtrelay-client -s 127.0.0.1 -p 5555 -n alice -r test
-```
-
-Terminal 3:
-
-```sh
-./utxtrelay-client -s 127.0.0.1 -p 5555 -n bob -r test
-```
-
-Type text in Alice's client. Bob should see it.
-
-## Run on VPS
-
-On VPS:
-
-```sh
-./utxtrelay-server -l 0.0.0.0 -p 5555
-```
-
-On clients:
-
-```sh
-./utxtrelay-client -s your.vps.example -p 5555 -n alice -r test
-./utxtrelay-client -s your.vps.example -p 5555 -n bob -r test
-```
-
-## Client commands
+Options:
 
 ```text
-text              send a room message
-/msg NAME text    send a direct message
-/who              request visible names in the current room
-/quit             send BYE and exit
+-l addr       listen address, default 0.0.0.0
+-p port       UDP port, default 5555
+-t seconds    peer timeout, default 90
+-m count      max peers, default 1024
+-v            verbose, repeat for more detail
 ```
 
-## Protocol summary
+## Plain client
 
-Binary packet format:
+```sh
+./utxtrelay-client -s vps.example.net -p 5555 -n alice -r test
+```
+
+Commands:
 
 ```text
-magic       4 bytes   "UTXT"
-version     1 byte    1
-type        1 byte
-flags       2 bytes
-seq         4 bytes
-session     8 bytes
-room_len    1 byte
-name_len    1 byte
-target_len  1 byte
-body_len    2 bytes
-payload     variable: room, name, target, body
+text              send room message
+/msg NAME text    send direct message
+/who              list visible peers in room
+/quit             exit
 ```
 
-Limits:
+## Ncurses client
+
+Build with ncurses support, then run the same binary with `-C` or `--curses`:
+
+```sh
+./utxtrelay-client -s vps.example.net -p 5555 -n alice -r test -C
+```
+
+Layout:
 
 ```text
-packet <= 1200 bytes
-room   <= 64 bytes
-name   <= 32 bytes
-target <= 32 bytes
-body   <= 900 bytes
+chat history | participants
+-------------+-------------
+message entry at bottom
 ```
 
-Packet types:
+Keys and commands:
 
 ```text
-1 HELLO
-2 HEARTBEAT
-3 ROOM_MSG
-4 DIRECT_MSG
-5 BYE
-6 WHO
-7 WHO_REPLY
-8 ERROR
+Enter             send current input
+/msg NAME text    direct message
+/who              refresh participant list
+/quit             exit
+F5                refresh participant list
+Esc               exit
+Ctrl-U            clear input
+Left/Right        move cursor
+Home/End          move cursor
+Backspace/Delete  edit input
 ```
 
-## NAT behavior
-
-The client sends `HELLO` and periodic `HEARTBEAT` packets. The server records the source IP and UDP port from the latest packet. Replies and relayed messages are sent to that endpoint.
-
-Default heartbeat: 20 seconds.
-Default server peer timeout: 90 seconds.
+The ncurses UI automatically sends `/who` every 30 seconds to refresh the
+participants column.
 
 ## Notes
 
-- UDP delivery is best-effort.
-- There is no retransmission.
-- There is no ordering guarantee.
-- There is no offline delivery.
-- Duplicate nicknames are not fully solved in user-facing output; internally the random session id prevents endpoint collisions.
+- UDP delivery is best-effort: no ordering or delivery guarantee.
+- Clients send heartbeat packets to keep NAT mappings alive.
+- Keep messages small. The protocol caps body size at 900 bytes and packet size
+  at 1200 bytes.
+- The server can technically inspect plaintext packets because encryption is not
+  implemented in this version.
