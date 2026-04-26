@@ -1,181 +1,157 @@
 # utxtrelay
 
-`utxtrelay` is a small UDP text relay/chat experiment written in C.
+`utxtrelay` is a small C-based text messaging experiment built around simple live packet delivery.
 
-It supports two delivery modes:
+It supports three transport modes:
 
-1. **VPS relay mode** — clients send UDP packets to a VPS relay server, which forwards packets to currently connected peers.
-2. **LAN multicast mode** — clients send directly to an IPv4 multicast group on the local network, without a server component.
+1. **VPS relay mode** — clients send UDP packets to a public relay server.
+2. **LAN multicast mode** — clients exchange UDP multicast packets directly on a local network.
+3. **Black fiber mode** — clients exchange raw Ethernet frames directly on an interface, without IP addresses, DHCP, routers, or a server.
 
-The project is intentionally simple:
+The project intentionally keeps state minimal. The server, when used, keeps only short-lived in-memory endpoint information needed to relay packets. It does not store messages.
 
-- no message history
-- no user database
-- no encryption in the initial design
-- no persistent server-side storage
-- minimal dependencies
-- plain terminal UI by default
-- optional ncurses full-screen UI
-
-> This is not private or secure messaging. In relay mode, the relay can technically inspect traffic. In multicast mode, every host that joins or observes the multicast traffic can technically receive packets.
+> This project does not provide encryption. Anyone able to observe the transport can read messages.
 
 ---
 
-## Components
+## Build
 
-```text
-utxtrelay-server   UDP relay server for VPS/global reach
-utxtrelay-client   UDP client with plain and optional ncurses UI
-```
-
-The server keeps only short-lived in-memory state for active peers:
-
-```text
-room
-nickname
-session id
-last source IP:port
-last seen timestamp
-```
-
-No chat history is stored by the server.
-
----
-
-## Building
-
-### Plain build
+Plain build:
 
 ```sh
 make clean
 make
 ```
 
-This builds the plain terminal client and server without ncurses.
-
-### Build with ncurses UI support
-
-Install wide ncurses development headers first.
-
-Debian/Ubuntu:
-
-```sh
-sudo apt install libncursesw5-dev
-```
-
-Then build:
+Build with ncurses UI support:
 
 ```sh
 make clean
 make WITH_CURSES=1
 ```
 
-The curses build should link with wide ncurses:
+The ncurses build should link against wide ncurses:
 
-```text
+```make
 -lncursesw
 ```
 
-This is needed for UTF-8 input such as `ä`, `ö`, and `å`.
+On Debian/Ubuntu:
+
+```sh
+sudo apt install build-essential libncursesw5-dev
+```
 
 ---
 
-## VPS relay mode
+## Binaries
 
-Start the relay server on a VPS:
+Typical outputs:
 
-```sh
-./utxtrelay-server -l 0.0.0.0 -p 5555 -v
+```text
+utxtrelay-server
+utxtrelay-client
 ```
 
-Start clients:
+The same client supports plain terminal mode and optional ncurses mode.
+
+Plain terminal mode is the default.
+
+Ncurses mode is enabled with:
 
 ```sh
-./utxtrelay-client -s your.vps.example -p 5555 -n alice -r test
-./utxtrelay-client -s your.vps.example -p 5555 -n bob   -r test
-```
-
-With ncurses UI:
-
-```sh
-./utxtrelay-client -s your.vps.example -p 5555 -n alice -r test -C
+-C
 ```
 
 or:
 
 ```sh
-./utxtrelay-client -s your.vps.example -p 5555 -n alice -r test --curses
+--curses
 ```
 
-### VPS firewall
+---
 
-On the VPS, allow inbound UDP to the relay port.
+# 1. VPS relay mode
 
-With UFW:
+Relay mode is useful when participants are behind NAT or are not on the same LAN.
+
+## Start server on VPS
+
+```sh
+./utxtrelay-server -l 0.0.0.0 -p 5555 -v
+```
+
+## Connect clients
+
+```sh
+./utxtrelay-client -s your.vps.example -p 5555 -n alice -r test
+```
+
+```sh
+./utxtrelay-client -s your.vps.example -p 5555 -n bob -r test
+```
+
+## Curses UI with relay mode
+
+```sh
+./utxtrelay-client -s your.vps.example -p 5555 -n alice -r test -C
+```
+
+## Server firewall
+
+On the VPS, allow inbound UDP on the relay port:
 
 ```sh
 sudo ufw allow 5555/udp
 ```
 
-Or restrict it to known source networks if appropriate.
+Relay clients usually need only outbound UDP access to the VPS.
 
 ---
 
-## LAN multicast mode
+# 2. LAN multicast mode
 
-LAN multicast mode does not use `utxtrelay-server`.
+LAN multicast mode is serverless. Each client joins an IPv4 multicast group and receives messages from other clients on the same LAN.
 
-Each client joins an IPv4 multicast group and sends packets directly to that group.
+Default suggested multicast group:
 
-Example:
+```text
+239.192.42.42
+```
+
+Default suggested UDP port:
+
+```text
+5555
+```
+
+## Run multicast clients
 
 ```sh
 ./utxtrelay-client -L -g 239.192.42.42 -p 5555 -n alice -r test
-./utxtrelay-client -L -g 239.192.42.42 -p 5555 -n bob   -r test
 ```
 
-With ncurses UI:
+```sh
+./utxtrelay-client -L -g 239.192.42.42 -p 5555 -n bob -r test
+```
+
+## Curses UI with multicast mode
 
 ```sh
 ./utxtrelay-client -L -g 239.192.42.42 -p 5555 -n alice -r test -C
 ```
 
-Options:
+## Multicast firewall note
 
-```text
--L              enable LAN multicast mode
--g ADDRESS      IPv4 multicast group, default example: 239.192.42.42
--p PORT         UDP port, for example 5555
--n NAME         local nickname
--r ROOM         room name
--C              use ncurses UI, if built with WITH_CURSES=1
-```
+In multicast mode, each client must allow inbound UDP on the multicast port because there is no relay server connection keeping state.
 
-Recommended multicast group range for private/local use:
-
-```text
-239.0.0.0/8
-```
-
-A practical default is:
-
-```text
-239.192.42.42:5555
-```
-
-The client sets multicast TTL to `1`, so packets should stay on the local LAN.
-
-### LAN multicast firewall / UFW note
-
-In multicast mode, every client must receive inbound UDP packets on the chosen port.
-
-If UFW is enabled, allow UDP port `5555` on each participating machine:
+Open UDP 5555:
 
 ```sh
 sudo ufw allow 5555/udp
 ```
 
-A more restrictive LAN-only rule is usually better. For example, if your LAN is `192.168.1.0/24`:
+Or restrict it to your LAN subnet, for example:
 
 ```sh
 sudo ufw allow from 192.168.1.0/24 to any port 5555 proto udp
@@ -187,101 +163,306 @@ Check UFW status:
 sudo ufw status verbose
 ```
 
-Relay/VPS mode usually only needs outbound UDP from the client to the VPS. Multicast mode is different: every participant both sends and receives on the multicast UDP port, so local inbound UDP must be allowed.
+## Multicast limitations
 
-### Multicast caveats
+LAN multicast may be blocked or degraded by:
 
-LAN multicast is simple, but network equipment can interfere with it:
+```text
+- guest Wi-Fi client isolation
+- some wireless access points
+- VLAN boundaries
+- local firewalls
+- routed networks
+- multicast filtering / IGMP snooping misconfiguration
+```
 
-- some Wi-Fi access points filter or throttle multicast
-- guest Wi-Fi/client isolation usually breaks peer discovery
-- VLANs usually block multicast unless configured otherwise
-- multicast normally does not cross subnets
-- local firewalls may block inbound UDP
-
-For same-LAN use, multicast is usually the best serverless option.
+Multicast is intended for same-LAN use.
 
 ---
 
-## Client commands
+# 3. Black fiber mode
 
-In both relay and multicast modes:
+Black fiber mode uses raw Ethernet frames directly on a network interface.
+
+It does not use:
+
+```text
+- IP addresses
+- UDP
+- DHCP
+- DNS
+- routers
+- the VPS relay server
+```
+
+It is intended for direct physical connectivity such as:
+
+```text
+- plain Ethernet cable between two hosts
+- dedicated switch/VLAN
+- media converters
+- point-to-point Ethernet over dark/black fiber
+```
+
+This mode is Linux-specific and uses `AF_PACKET` raw packet sockets.
+
+## Basic usage
+
+Bring the interface up:
+
+```sh
+sudo ip link set eth0 up
+```
+
+Run client A:
+
+```sh
+sudo ./utxtrelay-client -B -I eth0 -n alice -r test
+```
+
+Run client B on the other endpoint:
+
+```sh
+sudo ./utxtrelay-client -B -I eth0 -n bob -r test
+```
+
+## Curses UI with black fiber mode
+
+```sh
+sudo ./utxtrelay-client -B -I eth0 -n alice -r test -C
+```
+
+## No IP address required
+
+You may remove all IP configuration from the interface:
+
+```sh
+sudo ip addr flush dev eth0
+sudo ip link set eth0 up
+```
+
+Then run:
+
+```sh
+sudo ./utxtrelay-client -B -I eth0 -n alice -r test
+```
+
+## Required privileges
+
+Raw Ethernet sockets require root or Linux capabilities.
+
+Run with sudo:
+
+```sh
+sudo ./utxtrelay-client -B -I eth0 -n alice -r test
+```
+
+Or grant the binary raw socket capability:
+
+```sh
+sudo setcap cap_net_raw=eip ./utxtrelay-client
+```
+
+Then run without sudo:
+
+```sh
+./utxtrelay-client -B -I eth0 -n alice -r test
+```
+
+Depending on your system and how you manage interfaces, you may still need privileges to bring the interface up:
+
+```sh
+sudo ip link set eth0 up
+```
+
+## How black fiber mode works
+
+Black fiber mode sends the normal UTXT packet payload inside Ethernet frames.
+
+Frame model:
+
+```text
+Ethernet destination: ff:ff:ff:ff:ff:ff
+Ethernet source:      local interface MAC
+EtherType:            0x88B5
+Payload:              UTXT packet
+```
+
+The client maintains participants locally by observing:
+
+```text
+HELLO
+HEARTBEAT
+BYE
+ROOM messages
+DIRECT messages
+```
+
+No server is involved.
+
+## Black fiber limitations
+
+Black fiber mode works only across the same Layer-2 Ethernet segment.
+
+It should work over:
+
+```text
+- direct copper Ethernet cable
+- unmanaged switch
+- dedicated VLAN
+- Ethernet media converters
+- point-to-point fiber Ethernet link
+```
+
+It will not cross:
+
+```text
+- IP routers
+- the Internet
+- normal routed networks
+- tunnels that carry only IP
+```
+
+Some managed switches may filter unknown EtherTypes. If black fiber mode does not work across a switch, test first with a direct cable or check switch filtering/VLAN settings.
+
+---
+
+# Client commands
+
+Inside the client:
 
 ```text
 text              send room message
 /msg NAME text    send direct message
-/who              list visible peers
+/who              show visible participants
 /quit             exit
 ```
 
-In multicast mode, direct messages are only UI-filtered. They are not private; other clients on the multicast group may still receive the packet.
+In multicast and black fiber modes, `/who` is based on locally observed peers.
+
+In relay mode, `/who` asks the server.
 
 ---
 
-## Unicode / Scandinavian characters
+# Transport mode summary
 
-For curses mode, use a UTF-8 locale and wide ncurses.
-
-Example:
+## VPS relay
 
 ```sh
-export LANG=fi_FI.UTF-8
+./utxtrelay-client -s vps.example.net -p 5555 -n alice -r test
 ```
 
-or:
+Use when participants are not on the same LAN or are behind NAT.
+
+## LAN multicast
+
+```sh
+./utxtrelay-client -L -g 239.192.42.42 -p 5555 -n alice -r test
+```
+
+Use for serverless local LAN chat using UDP multicast.
+
+## Black fiber
+
+```sh
+sudo ./utxtrelay-client -B -I eth0 -n alice -r test
+```
+
+Use for direct Layer-2 Ethernet communication without IP infrastructure.
+
+---
+
+# Notes on privacy
+
+This project currently has no encryption.
+
+In all modes:
+
+```text
+- relay server operators may inspect relay traffic
+- LAN users may inspect multicast traffic
+- Layer-2 observers may inspect black fiber traffic
+```
+
+Direct messages are routing/UI-level direct messages, not cryptographic private messages.
+
+---
+
+# Notes on Unicode and ncurses
+
+The curses UI should be built with wide ncurses:
+
+```text
+ncursesw
+```
+
+The client uses a wide-character input buffer in curses mode and converts to UTF-8 when sending.
+
+Make sure your terminal locale is UTF-8, for example:
 
 ```sh
 export LANG=en_US.UTF-8
 ```
 
-Then build with:
+or:
 
 ```sh
-make clean
-make WITH_CURSES=1
+export LANG=fi_FI.UTF-8
 ```
 
-The curses client keeps its input line as wide characters internally and converts to UTF-8 when sending messages. This is needed so characters such as `ä`, `ö`, and `å` behave correctly with cursor movement and backspace.
+This is needed for characters such as:
+
+```text
+ä ö å Ä Ö Å
+```
 
 ---
 
-## Design notes
+# Suggested testing
 
-### Relay mode
+## Relay mode test
 
-```text
-client A -> VPS relay -> client B
-client B -> VPS relay -> client A
+On VPS:
+
+```sh
+./utxtrelay-server -p 5555 -v
 ```
 
-The server observes the UDP source IP and port from each client packet and uses that endpoint as the return path. Clients send periodic heartbeats to keep NAT mappings fresh.
+On two clients:
 
-### Multicast mode
-
-```text
-client A -> multicast group -> all clients in group
-client B -> multicast group -> all clients in group
+```sh
+./utxtrelay-client -s VPS_HOST -p 5555 -n alice -r test
+./utxtrelay-client -s VPS_HOST -p 5555 -n bob -r test
 ```
 
-There is no central server. Presence is maintained locally by observing `HELLO`, `HEARTBEAT`, and `BYE` packets from other clients.
+## Multicast mode test
 
----
+On two LAN clients:
 
-## Non-goals for the initial version
+```sh
+sudo ufw allow 5555/udp
+./utxtrelay-client -L -g 239.192.42.42 -p 5555 -n alice -r test
+./utxtrelay-client -L -g 239.192.42.42 -p 5555 -n bob -r test
+```
 
-- no encryption
-- no authentication beyond optional deployment-level filtering
-- no offline messages
-- no guaranteed delivery
-- no message history
-- no account system
+## Black fiber mode test
 
-Possible future additions:
+On both machines, connected by cable/fiber:
 
-- optional message acknowledgements
-- retransmit buffer
-- bridge between VPS relay and LAN multicast
-- optional shared room token
-- optional encryption layer
-- nickname autocomplete
-- scrollback navigation in curses UI
+```sh
+sudo ip addr flush dev eth0
+sudo ip link set eth0 up
+```
+
+Machine A:
+
+```sh
+sudo ./utxtrelay-client -B -I eth0 -n alice -r test
+```
+
+Machine B:
+
+```sh
+sudo ./utxtrelay-client -B -I eth0 -n bob -r test
+```
+

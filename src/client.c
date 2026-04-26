@@ -25,6 +25,12 @@
 #include <locale.h>
 #include <limits.h>
 
+#ifdef __linux__
+#include <linux/if_packet.h>
+#include <net/ethernet.h>
+#include <net/if.h>
+#endif
+
 #ifdef HAVE_NCURSES
 #include <wchar.h>
 #if defined(__has_include)
@@ -50,12 +56,15 @@ static void usage(const char *argv0) {
         "Usage:\n"
         "  Relay mode:     %s -s server [-p port] -n name -r room [-i heartbeat] [-C]\n"
         "  Multicast LAN:  %s -L [-g group] [-p port] -n name -r room [-i heartbeat] [-C]\n"
+        "  Black fiber:    %s -B -I iface -n name -r room [-i heartbeat] [-C]\n"
         "\n"
         "Options:\n"
         "  -s host       VPS relay server hostname or IP\n"
         "  -L            serverless IPv4 multicast LAN mode\n"
+        "  -B            black fiber/raw Ethernet mode, Linux only, no IP required\n"
+        "  -I iface      Ethernet interface for black fiber mode, e.g. eth0\n"
         "  -g group      multicast group, default 239.192.42.42\n"
-        "  -p port       UDP port, default %s\n"
+        "  -p port       UDP port, default %s; ignored in black fiber mode\n"
         "  -n name       local nickname, max %d bytes\n"
         "  -r room       room name, max %d bytes\n"
         "  -i seconds    heartbeat interval, default %d\n"
@@ -64,10 +73,10 @@ static void usage(const char *argv0) {
         "\n"
         "Interactive commands:\n"
         "  text              send room message\n"
-        "  /msg NAME text    send direct message; in multicast this is UI-filtered, not private\n"
-        "  /who              list visible names; server query in relay mode, local cache in multicast mode\n"
+        "  /msg NAME text    send direct message; in serverless modes this is UI-filtered, not private\n"
+        "  /who              list visible names; server query in relay mode, local cache in serverless modes\n"
         "  /quit             exit\n",
-        argv0, argv0, UTXT_DEFAULT_PORT, UTXT_MAX_NAME, UTXT_MAX_ROOM, UTXT_DEFAULT_HEARTBEAT_SEC);
+        argv0, argv0, argv0, UTXT_DEFAULT_PORT, UTXT_MAX_NAME, UTXT_MAX_ROOM, UTXT_DEFAULT_HEARTBEAT_SEC);
 }
 
 static int connect_udp(const char *host, const char *port) {
@@ -99,15 +108,71 @@ static int connect_udp(const char *host, const char *port) {
 struct client_transport {
     int fd;
     int multicast;
+    int blackfiber;
     struct sockaddr_storage dst;
     socklen_t dst_len;
 };
 
 static struct client_transport g_transport;
 static int g_multicast_mode = 0;
+static int g_blackfiber_mode = 0;
 static uint64_t g_local_session = 0;
 static const char *g_local_name = NULL;
 static const char *g_local_room = NULL;
+
+
+#define UTXT_ETHERTYPE 0x88B5
+
+static int create_blackfiber_eth(const char *ifname, struct client_transport *tr) {
+#ifndef __linux__
+    (void)ifname;
+    (void)tr;
+    fprintf(stderr, "black fiber mode is supported only on Linux AF_PACKET sockets\n");
+    return -1;
+#else
+    if (!ifname || !*ifname || !tr) return -1;
+
+    int fd = socket(AF_PACKET, SOCK_DGRAM, htons(UTXT_ETHERTYPE));
+    if (fd < 0) {
+        perror("socket AF_PACKET");
+        return -1;
+    }
+
+    unsigned int ifindex = if_nametoindex(ifname);
+    if (ifindex == 0) {
+        perror("if_nametoindex");
+        close(fd);
+        return -1;
+    }
+
+    struct sockaddr_ll bind_addr;
+    memset(&bind_addr, 0, sizeof(bind_addr));
+    bind_addr.sll_family = AF_PACKET;
+    bind_addr.sll_protocol = htons(UTXT_ETHERTYPE);
+    bind_addr.sll_ifindex = (int)ifindex;
+
+    if (bind(fd, (struct sockaddr *)&bind_addr, sizeof(bind_addr)) != 0) {
+        perror("bind AF_PACKET");
+        close(fd);
+        return -1;
+    }
+
+    struct sockaddr_ll dst;
+    memset(&dst, 0, sizeof(dst));
+    dst.sll_family = AF_PACKET;
+    dst.sll_protocol = htons(UTXT_ETHERTYPE);
+    dst.sll_ifindex = (int)ifindex;
+    dst.sll_halen = ETH_ALEN;
+    memset(dst.sll_addr, 0xff, ETH_ALEN);
+
+    memset(tr, 0, sizeof(*tr));
+    tr->fd = fd;
+    tr->blackfiber = 1;
+    memcpy(&tr->dst, &dst, sizeof(dst));
+    tr->dst_len = sizeof(dst);
+    return 0;
+#endif
+}
 
 static int create_multicast_udp(const char *group, const char *port, struct client_transport *tr) {
     if (!group || !port || !tr) return -1;
@@ -186,6 +251,7 @@ static int create_multicast_udp(const char *group, const char *port, struct clie
     memset(tr, 0, sizeof(*tr));
     tr->fd = fd;
     tr->multicast = 1;
+    tr->blackfiber = 0;
     memcpy(&tr->dst, &dst, sizeof(dst));
     tr->dst_len = sizeof(dst);
     return 0;
@@ -197,13 +263,14 @@ static int create_relay_udp(const char *host, const char *port, struct client_tr
     memset(tr, 0, sizeof(*tr));
     tr->fd = fd;
     tr->multicast = 0;
+    tr->blackfiber = 0;
     tr->dst_len = 0;
     return 0;
 }
 
 static int transport_send(struct client_transport *tr, const uint8_t *buf, size_t len) {
     ssize_t n;
-    if (tr->multicast) {
+    if (tr->multicast || tr->blackfiber) {
         n = sendto(tr->fd, buf, len, 0, (struct sockaddr *)&tr->dst, tr->dst_len);
     } else {
         n = send(tr->fd, buf, len, 0);
@@ -284,7 +351,7 @@ static int recv_packet(int fd, struct utxt_packet *pkt, char *err, size_t errlen
 }
 
 static int packet_is_for_local_client(const struct utxt_packet *pkt) {
-    if (!g_multicast_mode) return 1;
+    if (!g_multicast_mode && !g_blackfiber_mode) return 1;
 
     if (pkt->session == g_local_session) return 0;
     if (g_local_room && pkt->room[0] && strcmp(pkt->room, g_local_room) != 0) return 0;
@@ -317,10 +384,10 @@ static void plain_handle_rx(int fd) {
         printf("[who %s] %s\n", pkt.room, pkt.body_len ? pkt.body : "no peers visible");
         break;
     case UTXT_PKT_HELLO:
-        if (g_multicast_mode) printf("[join] %s\n", pkt.name);
+        if (g_multicast_mode || g_blackfiber_mode) printf("[join] %s\n", pkt.name);
         break;
     case UTXT_PKT_BYE:
-        if (g_multicast_mode) printf("[leave] %s\n", pkt.name);
+        if (g_multicast_mode || g_blackfiber_mode) printf("[leave] %s\n", pkt.name);
         break;
     case UTXT_PKT_HEARTBEAT:
         break;
@@ -345,7 +412,7 @@ static void plain_handle_stdin(int fd, uint32_t *seq, uint64_t session, const ch
     int rc = parse_command_and_send(fd, seq, session, room, name, line, errmsg, sizeof(errmsg));
     if (rc < 0) {
         fprintf(stderr, "%s\n", errmsg[0] ? errmsg : "command failed");
-    } else if (g_multicast_mode && rc == 1) {
+    } else if ((g_multicast_mode || g_blackfiber_mode) && rc == 1) {
         char *target = line + 5;
         while (*target == ' ') target++;
         char *body = strchr(target, ' ');
@@ -355,7 +422,7 @@ static void plain_handle_stdin(int fd, uint32_t *seq, uint64_t session, const ch
             printf("[dm -> %s] %s: %s\n", target, name, body);
             fflush(stdout);
         }
-    } else if (g_multicast_mode && rc == 2) {
+    } else if ((g_multicast_mode || g_blackfiber_mode) && rc == 2) {
         printf("[%s] %s: %s\n", room, name, line);
         fflush(stdout);
     }
@@ -479,7 +546,7 @@ static void tui_remove_user(struct tui_state *t, const char *name) {
 }
 
 static void tui_expire_users(struct tui_state *t, int heartbeat) {
-    if (!g_multicast_mode) return;
+    if (!g_multicast_mode && !g_blackfiber_mode) return;
     time_t now = time(NULL);
     int timeout = heartbeat * 4;
     if (timeout < 60) timeout = 60;
@@ -640,22 +707,22 @@ static void tui_handle_rx(struct tui_state *t, int fd) {
         tui_update_users_from_body(t, pkt.body);
         break;
     case UTXT_PKT_HELLO:
-        if (g_multicast_mode) {
+        if (g_multicast_mode || g_blackfiber_mode) {
             tui_add_or_touch_user(t, pkt.name);
             tui_add_line(t, 1, 0, "* %s joined", pkt.name);
         }
         break;
     case UTXT_PKT_HEARTBEAT:
-        if (g_multicast_mode) tui_add_or_touch_user(t, pkt.name);
+        if (g_multicast_mode || g_blackfiber_mode) tui_add_or_touch_user(t, pkt.name);
         break;
     case UTXT_PKT_BYE:
-        if (g_multicast_mode) {
+        if (g_multicast_mode || g_blackfiber_mode) {
             tui_remove_user(t, pkt.name);
             tui_add_line(t, 1, 0, "* %s left", pkt.name);
         }
         break;
     case UTXT_PKT_WHO:
-        if (g_multicast_mode) tui_add_or_touch_user(t, pkt.name);
+        if (g_multicast_mode || g_blackfiber_mode) tui_add_or_touch_user(t, pkt.name);
         break;
     case UTXT_PKT_ERROR:
         tui_add_line(t, 1, 0, "* server error: %s", pkt.body);
@@ -788,7 +855,7 @@ static void tui_handle_wch(struct tui_state *t, wint_t wch, int is_keycode,
             tui_redraw(t);
             break;
         case KEY_F(5):
-            if (g_multicast_mode) {
+            if (g_multicast_mode || g_blackfiber_mode) {
                 tui_expire_users(t, UTXT_DEFAULT_HEARTBEAT_SEC);
             } else if (send_packet(fd, UTXT_PKT_WHO, seq, session, t->room, t->name, "", "") != 0) {
                 tui_add_line(t, 1, 0, "* send /who failed: %s", strerror(errno));
@@ -857,11 +924,11 @@ static int run_curses_client(int fd, uint32_t *seq, uint64_t session,
     snprintf(t.users[0], sizeof(t.users[0]), "%s", name);
     t.user_seen[0] = time(NULL);
     t.user_count = 1;
-    tui_add_line(&t, 1, 0, g_multicast_mode ? "* multicast LAN mode as %s in room %s" : "* connected as %s in room %s", name, room);
+    tui_add_line(&t, 1, 0, g_blackfiber_mode ? "* black fiber mode as %s in room %s" : (g_multicast_mode ? "* multicast LAN mode as %s in room %s" : "* connected as %s in room %s"), name, room);
     tui_add_line(&t, 1, 0, "* commands: /msg NAME text, /who, /quit. F5 refreshes users. Esc exits.");
     tui_redraw(&t);
 
-    if (!g_multicast_mode) send_packet(fd, UTXT_PKT_WHO, seq, session, room, name, "", "");
+    if (!g_multicast_mode && !g_blackfiber_mode) send_packet(fd, UTXT_PKT_WHO, seq, session, room, name, "", "");
     time_t now = time(NULL);
     time_t next_hb = now + heartbeat;
     time_t next_who = now + WHO_INTERVAL_SEC;
@@ -902,7 +969,7 @@ static int run_curses_client(int fd, uint32_t *seq, uint64_t session,
             next_hb = now + heartbeat;
         }
         if (now >= next_who) {
-            if (g_multicast_mode) {
+            if (g_multicast_mode || g_blackfiber_mode) {
                 tui_expire_users(&t, heartbeat);
             } else if (send_packet(fd, UTXT_PKT_WHO, seq, session, room, name, "", "") != 0) {
                 tui_add_line(&t, 1, 0, "* who refresh failed: %s", strerror(errno));
@@ -934,18 +1001,24 @@ static int run_curses_client(int fd, uint32_t *seq, uint64_t session,
 int main(int argc, char **argv) {
     const char *host = NULL;
     const char *group = UTXT_DEFAULT_MCAST_GROUP;
+    const char *iface = NULL;
     const char *port = UTXT_DEFAULT_PORT;
     const char *name = NULL;
     const char *room = NULL;
     int heartbeat = UTXT_DEFAULT_HEARTBEAT_SEC;
     int use_curses = 0;
     int use_multicast = 0;
+    int use_blackfiber = 0;
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--curses") == 0 || strcmp(argv[i], "-C") == 0) {
             use_curses = 1;
         } else if (strcmp(argv[i], "-L") == 0 || strcmp(argv[i], "--multicast") == 0) {
             use_multicast = 1;
+        } else if (strcmp(argv[i], "-B") == 0 || strcmp(argv[i], "--blackfiber") == 0) {
+            use_blackfiber = 1;
+        } else if ((strcmp(argv[i], "-I") == 0 || strcmp(argv[i], "--interface") == 0) && i + 1 < argc) {
+            iface = argv[++i];
         } else if (strcmp(argv[i], "-s") == 0 && i + 1 < argc) {
             host = argv[++i];
         } else if (strcmp(argv[i], "-g") == 0 && i + 1 < argc) {
@@ -967,20 +1040,26 @@ int main(int argc, char **argv) {
         }
     }
 
-    if ((!use_multicast && !host) || (use_multicast && host) ||
+    if ((use_multicast && use_blackfiber) ||
+        (!use_multicast && !use_blackfiber && !host) ||
+        ((use_multicast || use_blackfiber) && host) ||
+        (use_blackfiber && !iface) ||
         !name || !room || heartbeat <= 0 ||
         strlen(name) > UTXT_MAX_NAME || strlen(room) > UTXT_MAX_ROOM) {
         usage(argv[0]);
         return 1;
     }
 
-    if (use_multicast) {
+    if (use_blackfiber) {
+        if (create_blackfiber_eth(iface, &g_transport) != 0) return 1;
+    } else if (use_multicast) {
         if (create_multicast_udp(group, port, &g_transport) != 0) return 1;
     } else {
         if (create_relay_udp(host, port, &g_transport) != 0) { perror("connect_udp"); return 1; }
     }
     int fd = g_transport.fd;
     g_multicast_mode = use_multicast;
+    g_blackfiber_mode = use_blackfiber;
     g_local_name = name;
     g_local_room = room;
 
@@ -999,9 +1078,9 @@ int main(int argc, char **argv) {
 
     int rc;
     if (use_curses)
-        rc = run_curses_client(fd, &seq, session, use_multicast ? group : host, port, room, name, heartbeat);
+        rc = run_curses_client(fd, &seq, session, use_blackfiber ? iface : (use_multicast ? group : host), use_blackfiber ? "eth" : port, room, name, heartbeat);
     else
-        rc = run_plain_client(fd, &seq, session, use_multicast ? group : host, port, room, name, heartbeat);
+        rc = run_plain_client(fd, &seq, session, use_blackfiber ? iface : (use_multicast ? group : host), use_blackfiber ? "eth" : port, room, name, heartbeat);
 
     close(fd);
     return rc;
