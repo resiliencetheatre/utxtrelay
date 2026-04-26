@@ -1,36 +1,30 @@
 # utxtrelay
 
-`utxtrelay` is a small C-based text messaging experiment built around simple live packet delivery.
+`utxtrelay` is a small C text messaging experiment with three transports:
 
-It supports three transport modes:
+1. **VPS relay mode** using UDP and a small relay server.
+2. **LAN multicast mode** using IPv4 UDP multicast with no server.
+3. **Blackfiber mode** using raw Ethernet frames with no IP address, no DHCP, no router, and no server.
 
-1. **VPS relay mode** — clients send UDP packets to a public relay server.
-2. **LAN multicast mode** — clients exchange UDP multicast packets directly on a local network.
-3. **Black fiber mode** — clients exchange raw Ethernet frames directly on an interface, without IP addresses, DHCP, routers, or a server.
-
-The project intentionally keeps state minimal. The server, when used, keeps only short-lived in-memory endpoint information needed to relay packets. It does not store messages.
-
-> This project does not provide encryption. Anyone able to observe the transport can read messages.
-
----
+The project is intentionally simple. It does not provide encryption, authentication, offline storage, or message history. Messages are live, best-effort packets.
 
 ## Build
 
-Plain build:
+Plain client and server:
 
 ```sh
 make clean
 make
 ```
 
-Build with ncurses UI support:
+With ncurses UI support:
 
 ```sh
 make clean
 make WITH_CURSES=1
 ```
 
-The ncurses build should link against wide ncurses:
+The curses build should link against wide-character ncurses:
 
 ```make
 -lncursesw
@@ -42,116 +36,123 @@ On Debian/Ubuntu:
 sudo apt install build-essential libncursesw5-dev
 ```
 
----
+## Programs
 
-## Binaries
-
-Typical outputs:
+Typical build outputs:
 
 ```text
 utxtrelay-server
 utxtrelay-client
 ```
 
-The same client supports plain terminal mode and optional ncurses mode.
+The client defaults to plain terminal mode. Add `-C` to use the ncurses UI.
 
-Plain terminal mode is the default.
+## Common client options
 
-Ncurses mode is enabled with:
+```text
+-n NAME       local nickname
+-r ROOM       room name
+-C            use ncurses interface
+```
+
+The curses interface has:
+
+```text
+chat view         main area
+participants     right column
+text entry        bottom line
+```
+
+UTF-8 input such as `ä`, `ö`, and `å` requires a UTF-8 locale, for example:
 
 ```sh
--C
+export LANG=fi_FI.UTF-8
 ```
 
 or:
 
 ```sh
---curses
+export LANG=en_US.UTF-8
 ```
+
+## Client commands
+
+Inside the client:
+
+```text
+text              send a room message
+/msg NAME text    send a direct message
+/who              request/show participants where supported
+/quit             exit
+```
+
+In multicast and blackfiber modes, direct messages are only UI/protocol filtered. They are not private, because every peer on the same local medium can technically receive the packet.
 
 ---
 
 # 1. VPS relay mode
 
-Relay mode is useful when participants are behind NAT or are not on the same LAN.
+Relay mode uses a VPS running `utxtrelay-server`. Clients send UDP packets to the server. The server remembers the source IP/UDP port of active clients and forwards packets to peers in the same room.
 
-## Start server on VPS
+Start server:
 
 ```sh
 ./utxtrelay-server -l 0.0.0.0 -p 5555 -v
 ```
 
-## Connect clients
+Client:
 
 ```sh
-./utxtrelay-client -s your.vps.example -p 5555 -n alice -r test
+./utxtrelay-client -s vps.example.net -p 5555 -n alice -r test
 ```
+
+With curses:
 
 ```sh
-./utxtrelay-client -s your.vps.example -p 5555 -n bob -r test
+./utxtrelay-client -s vps.example.net -p 5555 -n alice -r test -C
 ```
 
-## Curses UI with relay mode
-
-```sh
-./utxtrelay-client -s your.vps.example -p 5555 -n alice -r test -C
-```
-
-## Server firewall
-
-On the VPS, allow inbound UDP on the relay port:
-
-```sh
-sudo ufw allow 5555/udp
-```
-
-Relay clients usually need only outbound UDP access to the VPS.
+Relay mode is useful when users are behind NAT and need global reachability through a small VPS.
 
 ---
 
 # 2. LAN multicast mode
 
-LAN multicast mode is serverless. Each client joins an IPv4 multicast group and receives messages from other clients on the same LAN.
+LAN multicast mode uses IPv4 UDP multicast. There is no server. Each client joins the same multicast group and sends/receives packets directly on the LAN.
 
-Default suggested multicast group:
-
-```text
-239.192.42.42
-```
-
-Default suggested UDP port:
-
-```text
-5555
-```
-
-## Run multicast clients
+Example:
 
 ```sh
 ./utxtrelay-client -L -g 239.192.42.42 -p 5555 -n alice -r test
 ```
 
-```sh
-./utxtrelay-client -L -g 239.192.42.42 -p 5555 -n bob -r test
-```
-
-## Curses UI with multicast mode
+With curses:
 
 ```sh
 ./utxtrelay-client -L -g 239.192.42.42 -p 5555 -n alice -r test -C
 ```
 
-## Multicast firewall note
+Options:
 
-In multicast mode, each client must allow inbound UDP on the multicast port because there is no relay server connection keeping state.
+```text
+-L              enable LAN multicast mode
+-g ADDRESS      multicast group, default example: 239.192.42.42
+-p PORT         UDP port, for example 5555
+```
 
-Open UDP 5555:
+The multicast TTL is intended to be `1`, keeping packets on the local LAN.
+
+## UFW note for multicast
+
+Because multicast mode is serverless, each client must receive inbound UDP on the chosen port.
+
+Allow UDP port 5555:
 
 ```sh
 sudo ufw allow 5555/udp
 ```
 
-Or restrict it to your LAN subnet, for example:
+Or restrict it to your LAN subnet:
 
 ```sh
 sudo ufw allow from 192.168.1.0/24 to any port 5555 proto udp
@@ -163,306 +164,253 @@ Check UFW status:
 sudo ufw status verbose
 ```
 
-## Multicast limitations
-
-LAN multicast may be blocked or degraded by:
-
-```text
-- guest Wi-Fi client isolation
-- some wireless access points
-- VLAN boundaries
-- local firewalls
-- routed networks
-- multicast filtering / IGMP snooping misconfiguration
-```
-
-Multicast is intended for same-LAN use.
-
 ---
 
-# 3. Black fiber mode
+# 3. Blackfiber mode
 
-Black fiber mode uses raw Ethernet frames directly on a network interface.
+Blackfiber mode sends UTXT packets directly inside Ethernet frames. It does not use IP, UDP, DHCP, routing, or a server.
 
-It does not use:
-
-```text
-- IP addresses
-- UDP
-- DHCP
-- DNS
-- routers
-- the VPS relay server
-```
-
-It is intended for direct physical connectivity such as:
+This is intended for point-to-point or isolated layer-2 connectivity such as:
 
 ```text
-- plain Ethernet cable between two hosts
-- dedicated switch/VLAN
-- media converters
-- point-to-point Ethernet over dark/black fiber
+computer A NIC  <── Ethernet cable / fiber / media converters / switch ──>  computer B NIC
 ```
 
-This mode is Linux-specific and uses `AF_PACKET` raw packet sockets.
+It can be used over a plain Ethernet cable or over a black fiber path carrying Ethernet frames.
 
-## Basic usage
+## Important properties
+
+Blackfiber mode:
+
+```text
+- is Linux-specific
+- uses AF_PACKET raw sockets
+- uses custom EtherType 0x88B5
+- sends to Ethernet broadcast MAC ff:ff:ff:ff:ff:ff
+- reuses the normal UTXT packet format
+- keeps participant state locally from HELLO/HEARTBEAT/BYE packets
+- requires root or cap_net_raw
+- does not require an IP address on the interface
+```
+
+## Run blackfiber mode
 
 Bring the interface up:
 
 ```sh
-sudo ip link set eth0 up
+sudo ip link set enp0s31f6 up
 ```
 
-Run client A:
+Run client:
 
 ```sh
-sudo ./utxtrelay-client -B -I eth0 -n alice -r test
+sudo ./utxtrelay-client -B -I enp0s31f6 -n alice -r test
 ```
 
-Run client B on the other endpoint:
+With curses:
 
 ```sh
-sudo ./utxtrelay-client -B -I eth0 -n bob -r test
+sudo ./utxtrelay-client -B -I enp0s31f6 -n alice -r test -C
 ```
 
-## Curses UI with black fiber mode
+On the other computer, use its own interface name:
 
 ```sh
-sudo ./utxtrelay-client -B -I eth0 -n alice -r test -C
+sudo ip link set <iface> up
+sudo ./utxtrelay-client -B -I <iface> -n bob -r test
 ```
+
+Options:
+
+```text
+-B              enable blackfiber/raw Ethernet mode
+-I IFACE        network interface, for example eth0, enp0s31f6, enx...
+```
+
+The `-I` option is uppercase `I`.
 
 ## No IP address required
 
-You may remove all IP configuration from the interface:
+Blackfiber mode ignores IP configuration. The interface may have an IP address, but it is not used.
+
+For a clean isolated test, you can remove IP addresses from the interface:
 
 ```sh
-sudo ip addr flush dev eth0
-sudo ip link set eth0 up
+sudo ip addr flush dev enp0s31f6
+sudo ip link set enp0s31f6 up
 ```
 
 Then run:
 
 ```sh
-sudo ./utxtrelay-client -B -I eth0 -n alice -r test
+sudo ./utxtrelay-client -B -I enp0s31f6 -n alice -r test -C
 ```
 
-## Required privileges
+## Running without sudo
 
-Raw Ethernet sockets require root or Linux capabilities.
-
-Run with sudo:
-
-```sh
-sudo ./utxtrelay-client -B -I eth0 -n alice -r test
-```
-
-Or grant the binary raw socket capability:
+Raw Ethernet sockets need privileges. You can either run with `sudo`, or give the binary the needed capability:
 
 ```sh
 sudo setcap cap_net_raw=eip ./utxtrelay-client
 ```
 
-Then run without sudo:
+Then run as a normal user:
 
 ```sh
-./utxtrelay-client -B -I eth0 -n alice -r test
+./utxtrelay-client -B -I enp0s31f6 -n alice -r test
 ```
 
-Depending on your system and how you manage interfaces, you may still need privileges to bring the interface up:
+If this fails on your system, use `sudo` for testing first.
+
+## Testing with tcpdump
+
+On each host, you can verify that blackfiber frames are visible:
 
 ```sh
-sudo ip link set eth0 up
+sudo tcpdump -i enp0s31f6 -e ether proto 0x88b5
 ```
 
-## How black fiber mode works
-
-Black fiber mode sends the normal UTXT packet payload inside Ethernet frames.
-
-Frame model:
+Expected frames look like custom Ethernet frames with EtherType `0x88b5` and payload beginning with:
 
 ```text
-Ethernet destination: ff:ff:ff:ff:ff:ff
-Ethernet source:      local interface MAC
-EtherType:            0x88B5
-Payload:              UTXT packet
+UTXT
 ```
 
-The client maintains participants locally by observing:
+Example decoded payload beginning:
 
 ```text
-HELLO
-HEARTBEAT
-BYE
-ROOM messages
-DIRECT messages
+5554 5854 ...
 ```
 
-No server is involved.
+which is ASCII `UTXT`.
 
-## Black fiber limitations
+## Ethernet padding note
 
-Black fiber mode works only across the same Layer-2 Ethernet segment.
+Ethernet has a minimum frame size. Very small UTXT packets may be padded with trailing zero bytes by the Ethernet layer.
+
+The protocol parser must therefore accept packets where:
+
+```text
+received_length > declared_utxt_length
+```
+
+as long as all extra trailing bytes are zero padding.
+
+If you see errors like:
+
+```text
+length mismatch
+```
+
+in blackfiber mode, make sure your `protocol.c` includes the padding-tolerant parser fix. UDP mode receives exact datagram lengths, but raw Ethernet mode may expose padded frames.
+
+The parser should reject:
+
+```text
+- packets shorter than declared length
+- packets with non-zero bytes after declared length
+```
+
+but accept:
+
+```text
+- packets with trailing NUL padding after the declared UTXT packet
+```
+
+## Same-host testing caveat
+
+Do not rely on testing blackfiber mode by running two clients on the same host and same NIC. Many NICs/drivers do not loop transmitted raw Ethernet frames back to another local process on the same physical interface.
+
+Use two computers connected by:
+
+```text
+- direct Ethernet cable
+- isolated switch
+- media converters
+- black fiber Ethernet path
+```
+
+## Switches and networks
+
+Blackfiber mode should work over simple layer-2 Ethernet paths.
 
 It should work over:
 
 ```text
 - direct copper Ethernet cable
-- unmanaged switch
-- dedicated VLAN
+- simple unmanaged switch
+- dedicated VLAN that passes unknown EtherTypes
 - Ethernet media converters
-- point-to-point fiber Ethernet link
+- black fiber carrying Ethernet
 ```
 
-It will not cross:
+It will not work over:
 
 ```text
 - IP routers
 - the Internet
-- normal routed networks
-- tunnels that carry only IP
+- tunnels that only carry IP packets
+- networks that filter unknown EtherTypes
+- guest Wi-Fi/client-isolated networks
 ```
 
-Some managed switches may filter unknown EtherTypes. If black fiber mode does not work across a switch, test first with a direct cable or check switch filtering/VLAN settings.
+Some managed switches may filter unknown EtherTypes. If tcpdump shows transmitted frames on one side but not the other, check switch/VLAN filtering.
 
 ---
 
-# Client commands
+# Mode examples
 
-Inside the client:
-
-```text
-text              send room message
-/msg NAME text    send direct message
-/who              show visible participants
-/quit             exit
-```
-
-In multicast and black fiber modes, `/who` is based on locally observed peers.
-
-In relay mode, `/who` asks the server.
-
----
-
-# Transport mode summary
-
-## VPS relay
+VPS relay, plain UI:
 
 ```sh
 ./utxtrelay-client -s vps.example.net -p 5555 -n alice -r test
 ```
 
-Use when participants are not on the same LAN or are behind NAT.
+VPS relay, curses UI:
 
-## LAN multicast
+```sh
+./utxtrelay-client -s vps.example.net -p 5555 -n alice -r test -C
+```
+
+LAN multicast, plain UI:
 
 ```sh
 ./utxtrelay-client -L -g 239.192.42.42 -p 5555 -n alice -r test
 ```
 
-Use for serverless local LAN chat using UDP multicast.
-
-## Black fiber
+LAN multicast, curses UI:
 
 ```sh
-sudo ./utxtrelay-client -B -I eth0 -n alice -r test
+./utxtrelay-client -L -g 239.192.42.42 -p 5555 -n alice -r test -C
 ```
 
-Use for direct Layer-2 Ethernet communication without IP infrastructure.
-
----
-
-# Notes on privacy
-
-This project currently has no encryption.
-
-In all modes:
-
-```text
-- relay server operators may inspect relay traffic
-- LAN users may inspect multicast traffic
-- Layer-2 observers may inspect black fiber traffic
-```
-
-Direct messages are routing/UI-level direct messages, not cryptographic private messages.
-
----
-
-# Notes on Unicode and ncurses
-
-The curses UI should be built with wide ncurses:
-
-```text
-ncursesw
-```
-
-The client uses a wide-character input buffer in curses mode and converts to UTF-8 when sending.
-
-Make sure your terminal locale is UTF-8, for example:
+Blackfiber, plain UI:
 
 ```sh
-export LANG=en_US.UTF-8
+sudo ./utxtrelay-client -B -I enp0s31f6 -n alice -r test
 ```
 
-or:
+Blackfiber, curses UI:
 
 ```sh
-export LANG=fi_FI.UTF-8
-```
-
-This is needed for characters such as:
-
-```text
-ä ö å Ä Ö Å
+sudo ./utxtrelay-client -B -I enp0s31f6 -n alice -r test -C
 ```
 
 ---
 
-# Suggested testing
+# Privacy and security notes
 
-## Relay mode test
+This project intentionally starts without encryption.
 
-On VPS:
+That means:
 
-```sh
-./utxtrelay-server -p 5555 -v
+```text
+- VPS relay operators can inspect relay-mode traffic
+- LAN peers can inspect multicast traffic
+- blackfiber peers on the same layer-2 path can inspect raw Ethernet traffic
+- direct messages are not private cryptographic messages
 ```
 
-On two clients:
+The server, when used, should not store history or user databases. It only needs short-lived routing state.
 
-```sh
-./utxtrelay-client -s VPS_HOST -p 5555 -n alice -r test
-./utxtrelay-client -s VPS_HOST -p 5555 -n bob -r test
-```
-
-## Multicast mode test
-
-On two LAN clients:
-
-```sh
-sudo ufw allow 5555/udp
-./utxtrelay-client -L -g 239.192.42.42 -p 5555 -n alice -r test
-./utxtrelay-client -L -g 239.192.42.42 -p 5555 -n bob -r test
-```
-
-## Black fiber mode test
-
-On both machines, connected by cable/fiber:
-
-```sh
-sudo ip addr flush dev eth0
-sudo ip link set eth0 up
-```
-
-Machine A:
-
-```sh
-sudo ./utxtrelay-client -B -I eth0 -n alice -r test
-```
-
-Machine B:
-
-```sh
-sudo ./utxtrelay-client -B -I eth0 -n bob -r test
-```
-
+For private communication, encryption would need to be added later at the application layer.
