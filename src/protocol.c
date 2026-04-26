@@ -134,7 +134,24 @@ int utxt_parse_packet(const uint8_t *buf, size_t len, struct utxt_packet *pkt, c
     }
 
     size_t expected = hdr_len + pkt->room_len + pkt->name_len + pkt->target_len + pkt->body_len;
-    if (len != expected) { set_err(err, errlen, "length mismatch"); return -1; }
+    if (len < expected) {
+        set_err(err, errlen, "length mismatch");
+        return -1;
+    }
+
+    /*
+     * UDP delivers exactly the bytes sent, but raw Ethernet may expose the
+     * zero padding used to reach the Ethernet minimum frame size. Accept
+     * extra trailing NUL bytes, but reject any non-zero trailing data.
+     */
+    if (len > expected) {
+        for (size_t i = expected; i < len; i++) {
+            if (buf[i] != 0) {
+                set_err(err, errlen, "length mismatch");
+                return -1;
+            }
+        }
+    }
 
     if (pkt->room_len) { memcpy(pkt->room, p, pkt->room_len); p += pkt->room_len; }
     if (pkt->name_len) { memcpy(pkt->name, p, pkt->name_len); p += pkt->name_len; }
