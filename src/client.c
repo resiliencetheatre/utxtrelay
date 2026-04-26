@@ -1,3 +1,11 @@
+#ifndef _XOPEN_SOURCE
+#define _XOPEN_SOURCE 700
+#endif
+
+#ifndef _XOPEN_SOURCE_EXTENDED
+#define _XOPEN_SOURCE_EXTENDED 1
+#endif
+
 #include "protocol.h"
 
 #include <arpa/inet.h>
@@ -13,10 +21,20 @@
 #include <time.h>
 #include <unistd.h>
 #include <stdarg.h>
+#include <locale.h>
+#include <limits.h>
 
 #ifdef HAVE_NCURSES
-#include <ctype.h>
-#include <curses.h>
+#include <wchar.h>
+#if defined(__has_include)
+#  if __has_include(<ncursesw/curses.h>)
+#    include <ncursesw/curses.h>
+#  else
+#    include <curses.h>
+#  endif
+#else
+#  include <curses.h>
+#endif
 #endif
 
 static volatile sig_atomic_t g_stop = 0;
@@ -242,9 +260,9 @@ struct tui_state {
     int chat_count;
     char users[USERS_MAX][USER_NAME_MAX];
     int user_count;
-    char input[INPUT_MAX + 1];
-    size_t input_len;
-    size_t cursor_pos;
+    wchar_t input_w[INPUT_MAX + 1];
+    size_t input_len;      /* number of wide characters */
+    size_t cursor_pos;     /* cursor position in wide characters */
     const char *room;
     const char *name;
 };
@@ -348,9 +366,22 @@ static void tui_draw_input(struct tui_state *t) {
     mvwprintw(t->input_win, 0, 2, " message ");
 
     int avail = t->cols - 5;
+    if (avail < 1) avail = 1;
+
+    /* The editable line is stored as wchar_t, not UTF-8 bytes. */
     size_t start = 0;
     if ((int)t->cursor_pos >= avail) start = t->cursor_pos - (size_t)avail + 1;
-    mvwprintw(t->input_win, 1, 1, "> %.*s", avail, t->input + start);
+
+    wchar_t visible[INPUT_MAX + 1];
+    size_t vis_len = 0;
+    while (start + vis_len < t->input_len && (int)vis_len < avail) {
+        visible[vis_len] = t->input_w[start + vis_len];
+        vis_len++;
+    }
+    visible[vis_len] = L'\0';
+
+    mvwaddstr(t->input_win, 1, 1, "> ");
+    waddwstr(t->input_win, visible);
     wmove(t->input_win, 1, 3 + (int)(t->cursor_pos - start));
     wnoutrefresh(t->input_win);
 }
@@ -407,35 +438,76 @@ static void tui_handle_rx(struct tui_state *t, int fd) {
     }
 }
 
-static void tui_insert_char(struct tui_state *t, int ch) {
+static int tui_input_to_utf8(struct tui_state *t, char *out, size_t outsz) {
+    if (!out || outsz == 0) return -1;
+    out[0] = '\0';
+
+    mbstate_t st;
+    memset(&st, 0, sizeof(st));
+    size_t pos = 0;
+
+    for (size_t i = 0; i < t->input_len; i++) {
+        char mb[MB_LEN_MAX];
+        size_t n = wcrtomb(mb, t->input_w[i], &st);
+        if (n == (size_t)-1 || n == 0 || n > sizeof(mb)) return -1;
+        if (pos + n >= outsz) return -2;
+        memcpy(out + pos, mb, n);
+        pos += n;
+    }
+    out[pos] = '\0';
+    return 0;
+}
+
+static void tui_clear_input(struct tui_state *t) {
+    t->input_w[0] = L'\0';
+    t->input_len = 0;
+    t->cursor_pos = 0;
+}
+
+static void tui_insert_wchar(struct tui_state *t, wint_t wch) {
+    if (wch < 32 && wch != L'\t') return;
     if (t->input_len >= INPUT_MAX) return;
-    if (!isprint((unsigned char)ch) && ch != '\t') return;
-    memmove(t->input + t->cursor_pos + 1, t->input + t->cursor_pos, t->input_len - t->cursor_pos + 1);
-    t->input[t->cursor_pos] = (char)ch;
+
+    memmove(t->input_w + t->cursor_pos + 1,
+            t->input_w + t->cursor_pos,
+            (t->input_len - t->cursor_pos + 1) * sizeof(t->input_w[0]));
+    t->input_w[t->cursor_pos] = (wchar_t)wch;
     t->input_len++;
     t->cursor_pos++;
 }
 
 static void tui_backspace(struct tui_state *t) {
     if (t->cursor_pos == 0) return;
-    memmove(t->input + t->cursor_pos - 1, t->input + t->cursor_pos, t->input_len - t->cursor_pos + 1);
+    memmove(t->input_w + t->cursor_pos - 1,
+            t->input_w + t->cursor_pos,
+            (t->input_len - t->cursor_pos + 1) * sizeof(t->input_w[0]));
     t->cursor_pos--;
     t->input_len--;
 }
 
 static void tui_delete(struct tui_state *t) {
     if (t->cursor_pos >= t->input_len) return;
-    memmove(t->input + t->cursor_pos, t->input + t->cursor_pos + 1, t->input_len - t->cursor_pos);
+    memmove(t->input_w + t->cursor_pos,
+            t->input_w + t->cursor_pos + 1,
+            (t->input_len - t->cursor_pos) * sizeof(t->input_w[0]));
     t->input_len--;
 }
 
 static void tui_submit(struct tui_state *t, int fd, uint32_t *seq, uint64_t session) {
     if (t->input_len == 0) return;
+
     char line[INPUT_MAX + 1];
-    snprintf(line, sizeof(line), "%s", t->input);
-    t->input[0] = '\0';
-    t->input_len = 0;
-    t->cursor_pos = 0;
+    int conv = tui_input_to_utf8(t, line, sizeof(line));
+    if (conv == -2) {
+        tui_add_line(t, 1, 0, "* message is too long after UTF-8 encoding; shorten it");
+        return;
+    }
+    if (conv != 0) {
+        tui_add_line(t, 1, 0, "* could not convert input to UTF-8/local encoding");
+        return;
+    }
+
+    tui_clear_input(t);
 
     char errmsg[160];
     int rc = parse_command_and_send(fd, seq, session, t->room, t->name, line, errmsg, sizeof(errmsg));
@@ -459,54 +531,67 @@ static void tui_submit(struct tui_state *t, int fd, uint32_t *seq, uint64_t sess
     }
 }
 
-static void tui_handle_key(struct tui_state *t, int ch, int fd, uint32_t *seq, uint64_t session) {
-    switch (ch) {
-    case ERR:
-        break;
-    case '\n':
-    case '\r':
-    case KEY_ENTER:
+static void tui_handle_wch(struct tui_state *t, wint_t wch, int is_keycode,
+                           int fd, uint32_t *seq, uint64_t session) {
+    if (is_keycode) {
+        switch ((int)wch) {
+        case KEY_ENTER:
+            tui_submit(t, fd, seq, session);
+            break;
+        case KEY_LEFT:
+            if (t->cursor_pos > 0) t->cursor_pos--;
+            break;
+        case KEY_RIGHT:
+            if (t->cursor_pos < t->input_len) t->cursor_pos++;
+            break;
+        case KEY_HOME:
+            t->cursor_pos = 0;
+            break;
+        case KEY_END:
+            t->cursor_pos = t->input_len;
+            break;
+        case KEY_BACKSPACE:
+            tui_backspace(t);
+            break;
+        case KEY_DC:
+            tui_delete(t);
+            break;
+        case KEY_RESIZE:
+            tui_redraw(t);
+            break;
+        case KEY_F(5):
+            if (send_packet(fd, UTXT_PKT_WHO, seq, session, t->room, t->name, "", "") != 0)
+                tui_add_line(t, 1, 0, "* send /who failed: %s", strerror(errno));
+            break;
+        default:
+            break;
+        }
+        return;
+    }
+
+    switch (wch) {
+    case L'\n':
+    case L'\r':
         tui_submit(t, fd, seq, session);
         break;
-    case 27:
+    case 27: /* Esc */
         g_stop = 1;
         break;
-    case KEY_LEFT:
-        if (t->cursor_pos > 0) t->cursor_pos--;
-        break;
-    case KEY_RIGHT:
-        if (t->cursor_pos < t->input_len) t->cursor_pos++;
-        break;
-    case KEY_HOME:
     case 1: /* Ctrl-A */
         t->cursor_pos = 0;
         break;
-    case KEY_END:
     case 5: /* Ctrl-E */
         t->cursor_pos = t->input_len;
         break;
-    case KEY_BACKSPACE:
-    case 127:
     case 8:
+    case 127:
         tui_backspace(t);
         break;
-    case KEY_DC:
-        tui_delete(t);
-        break;
     case 21: /* Ctrl-U */
-        t->input[0] = '\0';
-        t->input_len = 0;
-        t->cursor_pos = 0;
-        break;
-    case KEY_RESIZE:
-        tui_redraw(t);
-        break;
-    case KEY_F(5):
-        if (send_packet(fd, UTXT_PKT_WHO, seq, session, t->room, t->name, "", "") != 0)
-            tui_add_line(t, 1, 0, "* send /who failed: %s", strerror(errno));
+        tui_clear_input(t);
         break;
     default:
-        tui_insert_char(t, ch);
+        tui_insert_wchar(t, wch);
         break;
     }
 }
@@ -516,6 +601,7 @@ static int run_curses_client(int fd, uint32_t *seq, uint64_t session,
                              const char *room, const char *name, int heartbeat) {
     (void)host;
     (void)port;
+    setlocale(LC_ALL, "");
     struct tui_state t;
     memset(&t, 0, sizeof(t));
     t.room = room;
@@ -571,8 +657,11 @@ static int run_curses_client(int fd, uint32_t *seq, uint64_t session,
         }
         if (pr > 0 && (pfd.revents & POLLIN)) tui_handle_rx(&t, fd);
 
-        int ch;
-        while ((ch = getch()) != ERR) tui_handle_key(&t, ch, fd, seq, session);
+        wint_t wch;
+        int gr;
+        while ((gr = get_wch(&wch)) != ERR) {
+            tui_handle_wch(&t, wch, gr == KEY_CODE_YES, fd, seq, session);
+        }
 
         now = time(NULL);
         if (now >= next_hb) {

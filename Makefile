@@ -1,5 +1,5 @@
 CC ?= cc
-CFLAGS ?= -D_DEFAULT_SOURCE -D_POSIX_C_SOURCE=200809L -O1 -Wall -Wextra -pedantic -std=c99
+CFLAGS ?= -D_DEFAULT_SOURCE -D_POSIX_C_SOURCE=200809L -D_XOPEN_SOURCE=700 -D_XOPEN_SOURCE_EXTENDED=1 -O1 -Wall -Wextra -pedantic -std=c99
 LDFLAGS ?=
 PREFIX ?= /usr/local
 WITH_CURSES ?= 0
@@ -14,7 +14,7 @@ CLIENT_BIN := utxtrelay-client
 
 ifeq ($(WITH_CURSES),1)
 CLIENT_CFLAGS := -DHAVE_NCURSES
-CLIENT_LDLIBS := -lncurses
+CLIENT_LDLIBS := -lncursesw
 else
 CLIENT_CFLAGS :=
 CLIENT_LDLIBS :=
