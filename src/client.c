@@ -33,6 +33,7 @@
 
 #ifdef HAVE_NCURSES
 #include <wchar.h>
+#include <wctype.h>
 #if defined(__has_include)
 #  if __has_include(<ncursesw/curses.h>)
 #    include <ncursesw/curses.h>
@@ -588,17 +589,137 @@ static int tui_layout(struct tui_state *t) {
     return 0;
 }
 
+static int tui_mb_to_wc(const char *s, wchar_t *out, size_t outcap) {
+    if (!s || !out || outcap == 0) return -1;
+
+    mbstate_t st;
+    memset(&st, 0, sizeof(st));
+    const char *p = s;
+    size_t n = mbsrtowcs(out, &p, outcap - 1, &st);
+    if (n == (size_t)-1) {
+        /* Fallback: keep byte-for-byte display for malformed input. */
+        size_t i = 0;
+        while (s[i] && i + 1 < outcap) {
+            unsigned char c = (unsigned char)s[i];
+            out[i] = (c >= 32 && c < 127) ? (wchar_t)c : L'?';
+            i++;
+        }
+        out[i] = L'\0';
+        return (int)i;
+    }
+    out[n] = L'\0';
+    return (int)n;
+}
+
+static int tui_wc_cell_width(wchar_t wc) {
+    int w = wcwidth(wc);
+    return w > 0 ? w : 1;
+}
+
+static int tui_wrap_wide_line(const wchar_t *ws, size_t wlen, int max_cols,
+                              size_t *starts, size_t *lens, int max_lines) {
+    if (!ws || !starts || !lens || max_cols <= 0 || max_lines <= 0) return 0;
+    if (wlen == 0) {
+        starts[0] = 0;
+        lens[0] = 0;
+        return 1;
+    }
+
+    int count = 0;
+    size_t pos = 0;
+    while (pos < wlen && count < max_lines) {
+        size_t start = pos;
+        size_t last_space = (size_t)-1;
+        int cols = 0;
+
+        while (pos < wlen) {
+            wchar_t wc = ws[pos];
+            if (wc == L'\n' || wc == L'\r') break;
+            int cw = tui_wc_cell_width(wc);
+            if (cols > 0 && cols + cw > max_cols) break;
+            if (iswspace(wc)) last_space = pos;
+            cols += cw;
+            pos++;
+            if (cols >= max_cols) break;
+        }
+
+        size_t end = pos;
+        if (end < wlen && ws[end] != L'\n' && ws[end] != L'\r' && last_space != (size_t)-1 && last_space >= start) {
+            end = last_space;
+            pos = last_space + 1;
+            while (pos < wlen && iswspace(ws[pos]) && ws[pos] != L'\n' && ws[pos] != L'\r') pos++;
+        }
+        if (end == start && pos == start) {
+            /* One very wide/unprintable character or max_cols too small. */
+            pos++;
+            end = pos;
+        }
+        starts[count] = start;
+        lens[count] = end > start ? end - start : 0;
+        count++;
+
+        while (pos < wlen && (ws[pos] == L'\n' || ws[pos] == L'\r')) pos++;
+    }
+    return count;
+}
+
+static void tui_draw_chat_segment(WINDOW *win, int y, int x, const wchar_t *ws, size_t len, int max_cols) {
+    int col = 0;
+    wmove(win, y, x);
+    for (size_t i = 0; i < len && col < max_cols; i++) {
+        int cw = tui_wc_cell_width(ws[i]);
+        if (col > 0 && col + cw > max_cols) break;
+        waddnwstr(win, &ws[i], 1);
+        col += cw;
+    }
+}
+
 static void tui_draw_chat(struct tui_state *t) {
     werase(t->chat_win);
     box(t->chat_win, 0, 0);
     mvwprintw(t->chat_win, 0, 2, " room: %s ", t->room);
 
     int inner_h = t->chat_h - 2;
-    int first = 0;
-    if (t->chat_count > inner_h) first = t->chat_count - inner_h;
+    int text_cols = t->chat_w - 10;
+    if (text_cols < 4) text_cols = 4;
 
-    for (int row = 0; row < inner_h && first + row < t->chat_count; row++) {
-        int idx = (t->chat_start + first + row) % CHAT_HISTORY;
+    struct render_line {
+        int chat_idx;
+        size_t start;
+        size_t len;
+        int first_segment;
+    } lines[512];
+    int line_count = 0;
+
+    for (int c = 0; c < t->chat_count; c++) {
+        int idx = (t->chat_start + c) % CHAT_HISTORY;
+        wchar_t wtext[CHAT_TEXT_MAX + 1];
+        int wlen_i = tui_mb_to_wc(t->chat[idx].text, wtext, sizeof(wtext) / sizeof(wtext[0]));
+        if (wlen_i < 0) continue;
+        size_t wlen = (size_t)wlen_i;
+
+        size_t starts[128];
+        size_t lens[128];
+        int wrapped = tui_wrap_wide_line(wtext, wlen, text_cols, starts, lens, 128);
+        for (int j = 0; j < wrapped; j++) {
+            if (line_count >= (int)(sizeof(lines) / sizeof(lines[0]))) {
+                memmove(lines, lines + 1, (sizeof(lines) - sizeof(lines[0])));
+                line_count--;
+            }
+            lines[line_count].chat_idx = idx;
+            lines[line_count].start = starts[j];
+            lines[line_count].len = lens[j];
+            lines[line_count].first_segment = (j == 0);
+            line_count++;
+        }
+    }
+
+    int first = 0;
+    if (line_count > inner_h) first = line_count - inner_h;
+
+    for (int row = 0; row < inner_h && first + row < line_count; row++) {
+        struct render_line *rl = &lines[first + row];
+        int idx = rl->chat_idx;
         char ts[16];
         struct tm tmv;
         localtime_r(&t->chat[idx].ts, &tmv);
@@ -608,7 +729,14 @@ static void tui_draw_chat(struct tui_state *t) {
             if (t->chat[idx].is_system) wattron(t->chat_win, COLOR_PAIR(2));
             else if (t->chat[idx].is_direct) wattron(t->chat_win, COLOR_PAIR(3));
         }
-        mvwprintw(t->chat_win, row + 1, 1, "[%s] %.*s", ts, t->chat_w - 10, t->chat[idx].text);
+
+        if (rl->first_segment) mvwprintw(t->chat_win, row + 1, 1, "[%s] ", ts);
+        else mvwprintw(t->chat_win, row + 1, 1, "       ");
+
+        wchar_t wtext[CHAT_TEXT_MAX + 1];
+        int wlen_i = tui_mb_to_wc(t->chat[idx].text, wtext, sizeof(wtext) / sizeof(wtext[0]));
+        if (wlen_i >= 0) tui_draw_chat_segment(t->chat_win, row + 1, 8, wtext + rl->start, rl->len, text_cols);
+
         if (t->color) {
             if (t->chat[idx].is_system) wattroff(t->chat_win, COLOR_PAIR(2));
             else if (t->chat[idx].is_direct) wattroff(t->chat_win, COLOR_PAIR(3));
