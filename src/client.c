@@ -13,6 +13,8 @@
 #include <netinet/in.h>
 #include <errno.h>
 #include <netdb.h>
+#include <ifaddrs.h>
+#include <net/if.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdio.h>
@@ -58,14 +60,14 @@ static void usage(const char *argv0) {
     fprintf(stderr,
         "Usage:\n"
         "  Relay mode:     %s -s server [-p port] -n name -r room [-i heartbeat] [-C]\n"
-        "  Multicast LAN:  %s -L [-g group] [-p port] -n name -r room [-i heartbeat] [-C]\n"
+        "  Multicast LAN:  %s -L [-I iface] [-g group] [-p port] -n name -r room [-i heartbeat] [-C]\n"
         "  Black fiber:    %s -B -I iface -n name -r room [-i heartbeat] [-C]\n"
         "\n"
         "Options:\n"
         "  -s host       VPS relay server hostname or IP\n"
         "  -L            serverless IPv4 multicast LAN mode\n"
         "  -B            black fiber/raw Ethernet mode, Linux only, no IP required\n"
-        "  -I iface      Ethernet interface for black fiber mode, e.g. eth0\n"
+        "  -I iface      network interface for multicast or black fiber mode, e.g. eth0\n"
         "  -g group      multicast group, default 239.192.42.42\n"
         "  -p port       UDP port, default %s; ignored in black fiber mode\n"
         "  -n name       local nickname, max %d bytes\n"
@@ -116,6 +118,7 @@ struct client_transport {
     int blackfiber;
     struct sockaddr_storage dst;
     socklen_t dst_len;
+    struct ip_mreq multicast_mreq;
 };
 
 static struct client_transport g_transport;
@@ -125,6 +128,8 @@ static uint64_t g_local_session = 0;
 static const char *g_local_name = NULL;
 static const char *g_local_room = NULL;
 static char g_send_error[96];
+static time_t g_last_peer_rx = 0;
+static time_t g_last_mcast_rejoin = 0;
 
 
 #define UTXT_ETHERTYPE 0x88B5
@@ -180,7 +185,25 @@ static int create_blackfiber_eth(const char *ifname, struct client_transport *tr
 #endif
 }
 
-static int create_multicast_udp(const char *group, const char *port, struct client_transport *tr) {
+static int interface_ipv4_address(const char *ifname, struct in_addr *addr) {
+    struct ifaddrs *ifas = NULL;
+    if (!ifname || !*ifname || !addr) return -1;
+    if (if_nametoindex(ifname) == 0 || getifaddrs(&ifas) != 0) return -1;
+
+    int found = -1;
+    for (struct ifaddrs *ifa = ifas; ifa; ifa = ifa->ifa_next) {
+        if (!ifa->ifa_addr || ifa->ifa_addr->sa_family != AF_INET || strcmp(ifa->ifa_name, ifname) != 0)
+            continue;
+        *addr = ((struct sockaddr_in *)ifa->ifa_addr)->sin_addr;
+        found = 0;
+        break;
+    }
+    freeifaddrs(ifas);
+    return found;
+}
+
+static int create_multicast_udp(const char *group, const char *port, const char *ifname,
+                                struct client_transport *tr) {
     if (!group || !port || !tr) return -1;
 
     struct in_addr group_addr;
@@ -227,7 +250,15 @@ static int create_multicast_udp(const char *group, const char *port, struct clie
     struct ip_mreq mreq;
     memset(&mreq, 0, sizeof(mreq));
     mreq.imr_multiaddr = group_addr;
-    mreq.imr_interface.s_addr = htonl(INADDR_ANY);
+    if (ifname) {
+        if (interface_ipv4_address(ifname, &mreq.imr_interface) != 0) {
+            fprintf(stderr, "interface %s has no usable IPv4 address\n", ifname);
+            close(fd);
+            return -1;
+        }
+    } else {
+        mreq.imr_interface.s_addr = htonl(INADDR_ANY);
+    }
     if (setsockopt(fd, IPPROTO_IP, IP_ADD_MEMBERSHIP, &mreq, sizeof(mreq)) != 0) {
         perror("setsockopt IP_ADD_MEMBERSHIP");
         close(fd);
@@ -237,6 +268,13 @@ static int create_multicast_udp(const char *group, const char *port, struct clie
     unsigned char ttl = 1;
     if (setsockopt(fd, IPPROTO_IP, IP_MULTICAST_TTL, &ttl, sizeof(ttl)) != 0) {
         perror("setsockopt IP_MULTICAST_TTL");
+        close(fd);
+        return -1;
+    }
+
+    if (ifname && setsockopt(fd, IPPROTO_IP, IP_MULTICAST_IF,
+                             &mreq.imr_interface, sizeof(mreq.imr_interface)) != 0) {
+        perror("setsockopt IP_MULTICAST_IF");
         close(fd);
         return -1;
     }
@@ -258,9 +296,29 @@ static int create_multicast_udp(const char *group, const char *port, struct clie
     tr->fd = fd;
     tr->multicast = 1;
     tr->blackfiber = 0;
+    tr->multicast_mreq = mreq;
     memcpy(&tr->dst, &dst, sizeof(dst));
     tr->dst_len = sizeof(dst);
     return 0;
+}
+
+static int multicast_rejoin(struct client_transport *tr) {
+    if (!tr || !tr->multicast) return -1;
+    /* Rate-limit retries even when the kernel rejects the refresh. */
+    g_last_mcast_rejoin = time(NULL);
+    (void)setsockopt(tr->fd, IPPROTO_IP, IP_DROP_MEMBERSHIP,
+                     &tr->multicast_mreq, sizeof(tr->multicast_mreq));
+    if (setsockopt(tr->fd, IPPROTO_IP, IP_ADD_MEMBERSHIP,
+                   &tr->multicast_mreq, sizeof(tr->multicast_mreq)) != 0 && errno != EADDRINUSE)
+        return -1;
+    return 0;
+}
+
+static int multicast_membership_unhealthy(time_t now, int heartbeat) {
+    int threshold = heartbeat * 4;
+    if (threshold < 60) threshold = 60;
+    time_t reference = g_last_peer_rx > g_last_mcast_rejoin ? g_last_peer_rx : g_last_mcast_rejoin;
+    return g_multicast_mode && now - reference >= threshold;
 }
 
 static int create_relay_udp(const char *host, const char *port, struct client_transport *tr) {
@@ -384,7 +442,11 @@ static int recv_packet(int fd, struct utxt_packet *pkt, char *err, size_t errlen
     uint8_t buf[UTXT_MAX_PACKET];
     ssize_t n = recv(fd, buf, sizeof(buf), 0);
     if (n <= 0) return -1;
-    return utxt_parse_packet(buf, (size_t)n, pkt, err, errlen);
+    int rc = utxt_parse_packet(buf, (size_t)n, pkt, err, errlen);
+    if (rc == 0 && g_multicast_mode && pkt->session != g_local_session &&
+        (!g_local_room || !pkt->room[0] || strcmp(pkt->room, g_local_room) == 0))
+        g_last_peer_rx = time(NULL);
+    return rc;
 }
 
 static int packet_is_for_local_client(const struct utxt_packet *pkt) {
@@ -512,6 +574,14 @@ static int run_plain_client(int fd, uint32_t *seq, uint64_t session,
         if (now >= next_hb) {
             if (send_packet(fd, UTXT_PKT_HEARTBEAT, seq, session, room, name, "", "") != 0) perror("send heartbeat");
             next_hb = now + heartbeat;
+        }
+        if (multicast_membership_unhealthy(now, heartbeat)) {
+            if (multicast_rejoin(&g_transport) != 0) perror("rejoin multicast group");
+            else {
+                fprintf(stderr, "multicast peer traffic timed out; rejoined group\n");
+                if (send_packet(fd, UTXT_PKT_HELLO, seq, session, room, name, "", "") != 0)
+                    perror("send hello after multicast rejoin");
+            }
         }
         if (pr == 0) continue;
         if (pfds[0].revents & POLLIN) plain_handle_rx(fd);
@@ -1162,6 +1232,15 @@ static int run_curses_client(int fd, uint32_t *seq, uint64_t session,
                 tui_add_line(&t, 1, 0, "* heartbeat failed: %s", strerror(errno));
             next_hb = now + heartbeat;
         }
+        if (multicast_membership_unhealthy(now, heartbeat)) {
+            if (multicast_rejoin(&g_transport) != 0)
+                tui_add_line(&t, 1, 0, "* multicast rejoin failed: %s", strerror(errno));
+            else {
+                tui_add_line(&t, 1, 0, "* multicast peer traffic timed out; rejoined group");
+                if (send_packet(fd, UTXT_PKT_HELLO, seq, session, room, name, "", "") != 0)
+                    tui_add_line(&t, 1, 0, "* hello after multicast rejoin failed: %s", strerror(errno));
+            }
+        }
         if (now >= next_who) {
             if (g_multicast_mode || g_blackfiber_mode) {
                 tui_expire_users(&t, heartbeat);
@@ -1252,7 +1331,7 @@ int main(int argc, char **argv) {
     if (use_blackfiber) {
         if (create_blackfiber_eth(iface, &g_transport) != 0) return 1;
     } else if (use_multicast) {
-        if (create_multicast_udp(group, port, &g_transport) != 0) return 1;
+        if (create_multicast_udp(group, port, iface, &g_transport) != 0) return 1;
     } else {
         if (create_relay_udp(host, port, &g_transport) != 0) { perror("connect_udp"); return 1; }
     }
@@ -1261,6 +1340,7 @@ int main(int argc, char **argv) {
     g_blackfiber_mode = use_blackfiber;
     g_local_name = name;
     g_local_room = room;
+    g_last_mcast_rejoin = time(NULL);
 
     signal(SIGINT, on_signal);
     signal(SIGTERM, on_signal);

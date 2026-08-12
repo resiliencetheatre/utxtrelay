@@ -2,7 +2,7 @@ CC ?= cc
 CFLAGS ?= -D_DEFAULT_SOURCE -D_POSIX_C_SOURCE=200809L -D_XOPEN_SOURCE=700 -D_XOPEN_SOURCE_EXTENDED=1 -O1 -Wall -Wextra -pedantic -std=c99
 LDFLAGS ?=
 PREFIX ?= /usr/local
-WITH_CURSES ?= 0
+WITH_CURSES ?= 1
 
 SRC_DIR := src
 COMMON := $(SRC_DIR)/protocol.c

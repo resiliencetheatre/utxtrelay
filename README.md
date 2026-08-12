@@ -12,18 +12,18 @@ offline storage, or message history. Messages are live, best-effort packets.
 
 ## Build
 
-Plain client and server:
+Client with ncurses support and server (the default):
 
 ```sh
 make clean
 make
 ```
 
-With ncurses UI support:
+Without ncurses UI support:
 
 ```sh
 make clean
-make WITH_CURSES=1
+make WITH_CURSES=0
 ```
 
 The curses build should link against wide-character ncurses:
@@ -177,7 +177,12 @@ Options:
 -L              enable LAN multicast mode
 -g ADDRESS      multicast group, default example: 239.192.42.42
 -p PORT         UDP port, for example 5555
+-I IFACE        IPv4 interface to join and send on, for example eth0 or wlan0
 ```
+
+When `-I` is omitted, the operating system selects the multicast interface.
+The client monitors traffic from other peers and refreshes its multicast group
+membership after a prolonged quiet period, then announces itself again.
 
 The multicast TTL is intended to be `1`, keeping packets on the local LAN.
 
