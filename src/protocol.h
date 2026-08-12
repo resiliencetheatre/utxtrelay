@@ -19,6 +19,7 @@
 #define UTXT_DEFAULT_MAX_PEERS 1024
 
 #define UTXT_FLAG_TOKEN_PRESENT 0x0001
+#define UTXT_FLAG_ENCRYPTED 0x0002
 
 enum utxt_packet_type {
     UTXT_PKT_HELLO = 1,

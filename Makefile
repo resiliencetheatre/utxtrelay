@@ -7,17 +7,17 @@ WITH_CURSES ?= 0
 SRC_DIR := src
 COMMON := $(SRC_DIR)/protocol.c
 SERVER_SRC := $(SRC_DIR)/server.c $(COMMON)
-CLIENT_SRC := $(SRC_DIR)/client.c $(COMMON)
+CLIENT_SRC := $(SRC_DIR)/client.c $(SRC_DIR)/crypto.c $(COMMON)
 
 SERVER_BIN := utxtrelay-server
 CLIENT_BIN := utxtrelay-client
 
 ifeq ($(WITH_CURSES),1)
 CLIENT_CFLAGS := -DHAVE_NCURSES
-CLIENT_LDLIBS := -lncursesw
+CLIENT_LDLIBS := -lncursesw -lsodium
 else
 CLIENT_CFLAGS :=
-CLIENT_LDLIBS :=
+CLIENT_LDLIBS := -lsodium
 endif
 
 .PHONY: all curses clean install uninstall
@@ -30,7 +30,7 @@ curses:
 $(SERVER_BIN): $(SERVER_SRC) $(SRC_DIR)/protocol.h
 	$(CC) $(CFLAGS) -o $@ $(SERVER_SRC) $(LDFLAGS)
 
-$(CLIENT_BIN): $(CLIENT_SRC) $(SRC_DIR)/protocol.h
+$(CLIENT_BIN): $(CLIENT_SRC) $(SRC_DIR)/protocol.h $(SRC_DIR)/crypto.h
 	$(CC) $(CFLAGS) $(CLIENT_CFLAGS) -o $@ $(CLIENT_SRC) $(LDFLAGS) $(CLIENT_LDLIBS)
 
 install: all

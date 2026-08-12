@@ -7,6 +7,7 @@
 #endif
 
 #include "protocol.h"
+#include "crypto.h"
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -24,6 +25,7 @@
 #include <stdarg.h>
 #include <locale.h>
 #include <limits.h>
+#include <sodium.h>
 
 #ifdef __linux__
 #include <linux/if_packet.h>
@@ -76,6 +78,8 @@ static void usage(const char *argv0) {
         "  text              send room message\n"
         "  /msg NAME text    send direct message; in serverless modes this is UI-filtered, not private\n"
         "  /who              list visible names; server query in relay mode, local cache in serverless modes\n"
+        "  /secret STRING    enable shared-secret encryption for messages\n"
+        "  /secret off       disable encryption and erase the local key\n"
         "  /quit             exit\n",
         argv0, argv0, argv0, UTXT_DEFAULT_PORT, UTXT_MAX_NAME, UTXT_MAX_ROOM, UTXT_DEFAULT_HEARTBEAT_SEC);
 }
@@ -120,6 +124,7 @@ static int g_blackfiber_mode = 0;
 static uint64_t g_local_session = 0;
 static const char *g_local_name = NULL;
 static const char *g_local_room = NULL;
+static char g_send_error[96];
 
 
 #define UTXT_ETHERTYPE 0x88B5
@@ -285,6 +290,13 @@ static int send_packet(int fd, uint8_t type, uint32_t *seq, uint64_t session,
     (void)fd;
     struct utxt_packet pkt;
     utxt_packet_init(&pkt, type, (*seq)++, session, room, name, target ? target : "", body ? body : "");
+    g_send_error[0] = '\0';
+    if ((type == UTXT_PKT_ROOM_MSG || type == UTXT_PKT_DIRECT_MSG) && utxt_crypto_enabled()) {
+        if (utxt_crypto_encrypt_packet(&pkt, body ? body : "", g_send_error, sizeof(g_send_error)) != 0) {
+            errno = EMSGSIZE;
+            return -1;
+        }
+    }
     uint8_t buf[UTXT_MAX_PACKET];
     size_t len = 0;
     if (utxt_build_packet(buf, sizeof(buf), &pkt, &len) != 0) return -1;
@@ -301,6 +313,30 @@ static int parse_command_and_send(int fd, uint32_t *seq, uint64_t session,
                                   const char *line, char *errmsg, size_t errmsg_len) {
     if (errmsg && errmsg_len) errmsg[0] = '\0';
     if (!line || line[0] == '\0') return 0;
+
+    if (strcmp(line, "/secret") == 0) {
+        if (errmsg) snprintf(errmsg, errmsg_len, "encryption is %s (encrypted message maximum: %zu bytes)",
+                            utxt_crypto_enabled() ? "enabled" : "disabled",
+                            utxt_crypto_max_plaintext());
+        return 3;
+    }
+    if (strncmp(line, "/secret ", 8) == 0) {
+        const char *value = line + 8;
+        while (*value == ' ') value++;
+        if (strcmp(value, "off") == 0) {
+            utxt_crypto_clear();
+            if (errmsg) snprintf(errmsg, errmsg_len, "encryption disabled; key erased");
+            return 3;
+        }
+        if (!*value) {
+            if (errmsg) snprintf(errmsg, errmsg_len, "usage: /secret STRING or /secret off");
+            return -1;
+        }
+        if (utxt_crypto_set_secret(value, room, errmsg, errmsg_len) != 0) return -1;
+        if (errmsg) snprintf(errmsg, errmsg_len, "encryption enabled (maximum message: %zu bytes)",
+                            utxt_crypto_max_plaintext());
+        return 3;
+    }
 
     if (strcmp(line, "/quit") == 0) {
         send_packet(fd, UTXT_PKT_BYE, seq, session, room, name, "", "");
@@ -331,14 +367,14 @@ static int parse_command_and_send(int fd, uint32_t *seq, uint64_t session,
             return -1;
         }
         if (send_packet(fd, UTXT_PKT_DIRECT_MSG, seq, session, room, name, target, body) != 0) {
-            if (errmsg) snprintf(errmsg, errmsg_len, "send direct failed: %s", strerror(errno));
+            if (errmsg) snprintf(errmsg, errmsg_len, "%s", g_send_error[0] ? g_send_error : "send direct failed");
             return -1;
         }
         return 1;
     }
 
     if (send_packet(fd, UTXT_PKT_ROOM_MSG, seq, session, room, name, "", line) != 0) {
-        if (errmsg) snprintf(errmsg, errmsg_len, "send room failed: %s", strerror(errno));
+        if (errmsg) snprintf(errmsg, errmsg_len, "%s", g_send_error[0] ? g_send_error : "send room failed");
         return -1;
     }
     return 2;
@@ -364,6 +400,19 @@ static int packet_is_for_local_client(const struct utxt_packet *pkt) {
     return 1;
 }
 
+static const char *message_body(const struct utxt_packet *pkt, char *out, size_t outlen,
+                                const char **marker) {
+    if (!(pkt->flags & UTXT_FLAG_ENCRYPTED)) {
+        *marker = "[clear] ";
+        return pkt->body;
+    }
+    int rc = utxt_crypto_decrypt_packet(pkt, out, outlen);
+    *marker = "[encrypted] ";
+    if (rc == 0) return out;
+    return rc == -1 ? "<unable to decrypt: no secret configured>"
+                    : "<unable to decrypt: incorrect secret or damaged message>";
+}
+
 
 static void plain_handle_rx(int fd) {
     struct utxt_packet pkt;
@@ -374,12 +423,16 @@ static void plain_handle_rx(int fd) {
     }
     if (!packet_is_for_local_client(&pkt)) return;
 
+    char plaintext[UTXT_MAX_BODY + 1];
+    const char *marker = "";
+    const char *body = (pkt.type == UTXT_PKT_ROOM_MSG || pkt.type == UTXT_PKT_DIRECT_MSG)
+        ? message_body(&pkt, plaintext, sizeof(plaintext), &marker) : pkt.body;
     switch (pkt.type) {
     case UTXT_PKT_ROOM_MSG:
-        printf("[%s] %s: %s\n", pkt.room, pkt.name, pkt.body);
+        printf("%s[%s] %s: %s\n", marker, pkt.room, pkt.name, body);
         break;
     case UTXT_PKT_DIRECT_MSG:
-        printf("[dm] %s: %s\n", pkt.name, pkt.body);
+        printf("%s[dm] %s: %s\n", marker, pkt.name, body);
         break;
     case UTXT_PKT_WHO_REPLY:
         printf("[who %s] %s\n", pkt.room, pkt.body_len ? pkt.body : "no peers visible");
@@ -413,6 +466,9 @@ static void plain_handle_stdin(int fd, uint32_t *seq, uint64_t session, const ch
     int rc = parse_command_and_send(fd, seq, session, room, name, line, errmsg, sizeof(errmsg));
     if (rc < 0) {
         fprintf(stderr, "%s\n", errmsg[0] ? errmsg : "command failed");
+    } else if (rc == 3) {
+        fprintf(stderr, "%s\n", errmsg);
+        sodium_memzero(line, sizeof(line));
     } else if ((g_multicast_mode || g_blackfiber_mode) && rc == 1) {
         char *target = line + 5;
         while (*target == ' ') target++;
@@ -420,11 +476,11 @@ static void plain_handle_stdin(int fd, uint32_t *seq, uint64_t session, const ch
         if (body) {
             *body++ = '\0';
             while (*body == ' ') body++;
-            printf("[dm -> %s] %s: %s\n", target, name, body);
+            printf("%s[dm -> %s] %s: %s\n", utxt_crypto_enabled() ? "[encrypted] " : "[clear] ", target, name, body);
             fflush(stdout);
         }
     } else if ((g_multicast_mode || g_blackfiber_mode) && rc == 2) {
-        printf("[%s] %s: %s\n", room, name, line);
+        printf("%s[%s] %s: %s\n", utxt_crypto_enabled() ? "[encrypted] " : "[clear] ", room, name, line);
         fflush(stdout);
     }
 }
@@ -434,7 +490,7 @@ static int run_plain_client(int fd, uint32_t *seq, uint64_t session,
                             const char *room, const char *name, int heartbeat) {
     fprintf(stderr, "connected to %s:%s as %s in room %s, session=%016llx\n",
             host, port, name, room, (unsigned long long)session);
-    fprintf(stderr, "type text, /msg NAME text, /who, or /quit\n");
+    fprintf(stderr, "type text, /msg NAME text, /secret STRING, /who, or /quit\n");
 
     struct pollfd pfds[2];
     pfds[0].fd = fd;
@@ -766,7 +822,7 @@ static void tui_draw_users(struct tui_state *t) {
 static void tui_draw_input(struct tui_state *t) {
     werase(t->input_win);
     box(t->input_win, 0, 0);
-    mvwprintw(t->input_win, 0, 2, " message ");
+    mvwprintw(t->input_win, 0, 2, " message [%s] ", utxt_crypto_enabled() ? "encrypted" : "clear");
 
     int avail = t->cols - 5;
     if (avail < 1) avail = 1;
@@ -777,8 +833,10 @@ static void tui_draw_input(struct tui_state *t) {
 
     wchar_t visible[INPUT_MAX + 1];
     size_t vis_len = 0;
+    int secret_input = t->input_len >= 8 && wcsncmp(t->input_w, L"/secret ", 8) == 0;
     while (start + vis_len < t->input_len && (int)vis_len < avail) {
-        visible[vis_len] = t->input_w[start + vis_len];
+        size_t input_pos = start + vis_len;
+        visible[vis_len] = (secret_input && input_pos >= 8) ? L'*' : t->input_w[input_pos];
         vis_len++;
     }
     visible[vis_len] = L'\0';
@@ -824,12 +882,16 @@ static void tui_handle_rx(struct tui_state *t, int fd) {
     }
     if (!packet_is_for_local_client(&pkt)) return;
 
+    char plaintext[UTXT_MAX_BODY + 1];
+    const char *marker = "";
+    const char *body = (pkt.type == UTXT_PKT_ROOM_MSG || pkt.type == UTXT_PKT_DIRECT_MSG)
+        ? message_body(&pkt, plaintext, sizeof(plaintext), &marker) : pkt.body;
     switch (pkt.type) {
     case UTXT_PKT_ROOM_MSG:
-        tui_add_line(t, 0, 0, "%s: %s", pkt.name, pkt.body);
+        tui_add_line(t, 0, 0, "%s%s: %s", marker, pkt.name, body);
         break;
     case UTXT_PKT_DIRECT_MSG:
-        tui_add_line(t, 0, 1, "[dm] %s: %s", pkt.name, pkt.body);
+        tui_add_line(t, 0, 1, "%s[dm] %s: %s", marker, pkt.name, body);
         break;
     case UTXT_PKT_WHO_REPLY:
         tui_update_users_from_body(t, pkt.body);
@@ -882,7 +944,7 @@ static int tui_input_to_utf8(struct tui_state *t, char *out, size_t outsz) {
 }
 
 static void tui_clear_input(struct tui_state *t) {
-    t->input_w[0] = L'\0';
+    sodium_memzero(t->input_w, sizeof(t->input_w));
     t->input_len = 0;
     t->cursor_pos = 0;
 }
@@ -936,6 +998,9 @@ static void tui_submit(struct tui_state *t, int fd, uint32_t *seq, uint64_t sess
     int rc = parse_command_and_send(fd, seq, session, t->room, t->name, line, errmsg, sizeof(errmsg));
     if (rc < 0) {
         tui_add_line(t, 1, 0, "* %s", errmsg[0] ? errmsg : "command failed");
+    } else if (rc == 3) {
+        tui_add_line(t, 1, 0, "* %s", errmsg);
+        sodium_memzero(line, sizeof(line));
     } else if (rc == 1) {
         const char *target = line + 5;
         while (*target == ' ') target++;
@@ -947,10 +1012,11 @@ static void tui_submit(struct tui_state *t, int fd, uint32_t *seq, uint64_t sess
             memcpy(target_copy, target, n);
             target_copy[n] = '\0';
             while (*body == ' ') body++;
-            tui_add_line(t, 0, 1, "[dm -> %s] %s: %s", target_copy, t->name, body);
+            tui_add_line(t, 0, 1, "%s[dm -> %s] %s: %s",
+                         utxt_crypto_enabled() ? "[encrypted] " : "[clear] ", target_copy, t->name, body);
         }
     } else if (rc == 2) {
-        tui_add_line(t, 0, 0, "%s: %s", t->name, line);
+        tui_add_line(t, 0, 0, "%s%s: %s", utxt_crypto_enabled() ? "[encrypted] " : "[clear] ", t->name, line);
     }
 }
 
@@ -1053,7 +1119,7 @@ static int run_curses_client(int fd, uint32_t *seq, uint64_t session,
     t.user_seen[0] = time(NULL);
     t.user_count = 1;
     tui_add_line(&t, 1, 0, g_blackfiber_mode ? "* black fiber mode as %s in room %s" : (g_multicast_mode ? "* multicast LAN mode as %s in room %s" : "* connected as %s in room %s"), name, room);
-    tui_add_line(&t, 1, 0, "* commands: /msg NAME text, /who, /quit. F5 refreshes users. Esc exits.");
+    tui_add_line(&t, 1, 0, "* commands: /msg NAME text, /secret STRING, /secret off, /who, /quit.");
     tui_redraw(&t);
 
     if (!g_multicast_mode && !g_blackfiber_mode) send_packet(fd, UTXT_PKT_WHO, seq, session, room, name, "", "");
@@ -1178,6 +1244,11 @@ int main(int argc, char **argv) {
         return 1;
     }
 
+    if (utxt_crypto_init() != 0) {
+        fprintf(stderr, "failed to initialize libsodium\n");
+        return 1;
+    }
+
     if (use_blackfiber) {
         if (create_blackfiber_eth(iface, &g_transport) != 0) return 1;
     } else if (use_multicast) {
@@ -1210,6 +1281,7 @@ int main(int argc, char **argv) {
     else
         rc = run_plain_client(fd, &seq, session, use_blackfiber ? iface : (use_multicast ? group : host), use_blackfiber ? "eth" : port, room, name, heartbeat);
 
+    utxt_crypto_clear();
     close(fd);
     return rc;
 }

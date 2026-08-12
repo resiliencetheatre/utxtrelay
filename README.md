@@ -6,7 +6,9 @@
 2. **LAN multicast mode** using IPv4 UDP multicast with no server.
 3. **Blackfiber mode** using raw Ethernet frames with no IP address, no DHCP, no router, and no server.
 
-The project is intentionally simple. It does not provide encryption, authentication, offline storage, or message history. Messages are live, best-effort packets.
+The project is intentionally simple. It supports optional client-side shared-secret
+message encryption, but does not provide individual identity authentication,
+offline storage, or message history. Messages are live, best-effort packets.
 
 ## Build
 
@@ -34,6 +36,12 @@ On Debian/Ubuntu:
 
 ```sh
 sudo apt install build-essential libncursesw5-dev
+```
+
+The client also requires libsodium. On Debian/Ubuntu:
+
+```sh
+sudo apt install libsodium-dev
 ```
 
 ## Programs
@@ -82,11 +90,42 @@ Inside the client:
 ```text
 text              send a room message
 /msg NAME text    send a direct message
+/secret STRING    derive and enable a room encryption key from STRING
+/secret           show local encryption status
+/secret off       disable encryption and erase the local key
 /who              request/show participants where supported
 /quit             exit
 ```
 
 In multicast and blackfiber modes, direct messages are only UI/protocol filtered. They are not private, because every peer on the same local medium can technically receive the packet.
+
+## Shared-secret encryption
+
+Encryption is configured locally from inside each client. For example, every
+participant who should exchange encrypted messages enters:
+
+```text
+/secret correct horse battery staple
+```
+
+Subsequent room and direct-message bodies are encrypted and authenticated with
+XChaCha20-Poly1305. Argon2id derives the key from the secret and room name. The
+secret is never sent to the relay or other clients. The curses interface masks
+the secret while it is typed; a plain terminal may still echo terminal input.
+
+Encrypted and clear messages can coexist. The UI labels every message as
+`[encrypted]` or `[clear]`. A client without the correct secret displays an
+unable-to-decrypt notice. Use `/secret off` to return to clear messages.
+
+Encryption reduces the maximum message body from 900 bytes to the limit reported
+by `/secret`, because each message carries a nonce, authentication tag, and Base64
+encoding.
+
+The server requires no encryption support and remains unchanged. It can still
+see metadata including room names, nicknames, direct-message targets, packet
+sizes, and timing. Anyone who knows the shared secret can produce a valid message
+under any nickname, and weak secrets can be tested offline from captured traffic.
+Use a long random secret or a strong multiword passphrase.
 
 ---
 
