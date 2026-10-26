@@ -1,2 +1,5 @@
 utxtrelay-client
 utxtrelay-server
+
+utxtrelay-console-client
+tests/test_console_unit

@@ -51,6 +51,7 @@ Typical build outputs:
 ```text
 utxtrelay-server
 utxtrelay-client
+utxtrelay-console-client
 ```
 
 The client defaults to plain terminal mode. Add `-C` to use the ncurses UI.
@@ -444,17 +445,41 @@ sudo ./utxtrelay-client -B -I enp0s31f6 -n alice -r test -C
 
 # Privacy and security notes
 
-This project intentionally starts without encryption.
+Shared-secret encryption is optional and disabled initially. Without it, the
+relay and local-medium peers can read message bodies. With it, room/nickname/
+target metadata remains visible and individual identities are not authenticated.
+See the shared-secret section above for the actual encryption behavior.
 
-That means:
+## LVGL console connector
 
-```text
-- VPS relay operators can inspect relay-mode traffic
-- LAN peers can inspect multicast traffic
-- blackfiber peers on the same layer-2 path can inspect raw Ethernet traffic
-- direct messages are not private cryptographic messages
+`utxtrelay-console-client` provides a headless UDP relay client and a local
+Unix-domain `SOCK_SEQPACKET` API for the LVGL Messaging tab. It requires libsodium
+but not ncurses. For a native build:
+
+```sh
+make WITH_CURSES=0
+mkdir -m 700 /tmp/my-utxtrelay
+./utxtrelay-console-client -s 127.0.0.1 -p 5555 -n alice -r test \
+    --socket /tmp/my-utxtrelay/console.sock
+# In another terminal, with a relay server running at the configured address:
+UTXTRELAY_SOCKET=/tmp/my-utxtrelay/console.sock /usr/bin/lvgl-console-launcher
 ```
 
-The server, when used, should not store history or user databases. It only needs short-lived routing state.
+Use plain text for room chat, `/msg NAME text` for direct messages, `/who` for
+participants, `/secret STRING` or `/secret off` for encryption, and `/status`
+(or `/secret` alone) for state. An accepted send is labelled submitted, not
+delivered. Incoming messages remain available while the UI is detached, up to
+100 retained events. No messages or keys are saved to disk.
 
-For private communication, encryption would need to be added later at the application layer.
+The API, byte limits, reconnection semantics and service setup are described in
+[CONSOLE-IPC.md](CONSOLE-IPC.md). The Buildroot external tree supplies the local
+`utxtrelay` package and PocketTerm startup services. Configure
+`/etc/default/utxtrelay` on the device; the shipped loopback address is a
+placeholder, and no relay server is automatically started.
+
+Validation:
+
+```sh
+make test          # protocol/crypto/replay tests using local socket pairs
+make test-network  # real loopback relay + two connectors; needs socket permission
+```
