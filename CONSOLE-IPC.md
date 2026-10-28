@@ -57,18 +57,18 @@ On every new connection, the UI first sends:
 UX1 0 LAST_EPOCH LAST_EVENT RESUME\n
 ```
 
-Use zero cursors for a fresh UI. The connector sends STATE and replays retained
-CHAT/NOTICE events newer than the cursor. The epoch is a random nonzero value
-for this connector process; a changed epoch means the previous history is
-lost. The latest 100 chat/notice events are retained in RAM. Their event IDs
-increase within the epoch. GAP warns when a reconnect cursor has fallen behind
-the retained history. A cursor ahead of the current history replays the buffer.
-There is no offline queue or persistence to disk.
+Use zero cursors for a fresh UI. The connector sends STATE and subscribes the
+UI to live events only. Resume cursors are accepted for compatibility but do
+not trigger replay. The epoch is a random nonzero value for this connector
+process; CHAT/NOTICE event IDs increase within the epoch. No message backlog,
+offline queue, or disk persistence exists. Messages arriving without a
+subscribed UI are discarded.
 
 A UI must send RESUME within five seconds. A second RESUME on the same
 connection is invalid. Subsequent commands use nonzero request IDs and zero
 epoch/event fields. The connector queues at most 128 outgoing records and
-closes a slow UI when that queue fills; the UI can reconnect and resume.
+closes a slow UI when that queue fills; the UI can reconnect for future events.
+Delivery queue entries are wiped after sending or disconnecting.
 
 ## Commands
 
@@ -96,7 +96,7 @@ chat messages, because the relay has no delivery acknowledgements.
 ## Events
 
 All events carry the current connector epoch. Event ID is nonzero only for
-retained CHAT/NOTICE events. Replies carry the command request ID; spontaneous
+live CHAT/NOTICE events. Replies carry the command request ID; spontaneous
 events use request zero.
 
 | Type | Payload |
@@ -104,10 +104,9 @@ events use request zero.
 | STATE | Display text: nickname, room, relay responsiveness, encryption, byte limit |
 | PEERS | Space-separated participant snapshot from relay |
 | CHAT | Display text with sender, clear/encrypted marker, direct target/type and body |
-| NOTICE | Retained asynchronous relay error, including original UTXT packet sequence |
+| NOTICE | Live asynchronous relay error, including original UTXT packet sequence |
 | OK | Command result; SEND/DIRECT means submitted to the network, **not delivered** |
 | ERROR | Command validation/submission failure |
-| GAP | Non-retained history-expiry notice |
 
 CHAT/STATE are presentation strings in v1; consumers must not parse them to
 infer transport or security guarantees. A future structured metadata format
@@ -125,4 +124,5 @@ input, reports uncertainty, and never automatically resends it.
 The UI polls nonblocking every 100 ms (including other tabs and screen blanking),
 processes at most 16 records per tick, reconnects once per second, and permits
 one command in flight with a ten-second result timeout. UI memory is bounded
-to 100 history rows independently of the connector's history.
+to 100 visible chat rows in RAM. CLEAR removes these rows and the draft entry;
+closing the UI discards them. Reconnecting never restores cleared messages.

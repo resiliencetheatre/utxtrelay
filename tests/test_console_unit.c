@@ -38,10 +38,10 @@ int main(void) {
     net = pair[0]; remote = pair[1]; peer = ui[0];
     room = "test"; name = "alice"; epoch = 123; session = 456;
     run("RESUME", ""); assert(subscribed && has("STATE")); reset_queue();
-    run("SEND", "offline"); assert(has("ERROR") && hcount == 0); reset_queue();
+    run("SEND", "offline"); assert(has("ERROR")); reset_queue();
     last_rx = now();
     run("SEND", "Hello äöå");
-    assert(has("OK") && has("submitted") && hcount == 1);
+    assert(has("OK") && has("submitted"));
     struct utxt_packet p = receive_sent();
     assert(p.type == UTXT_PKT_ROOM_MSG && !strcmp(p.body, "Hello äöå"));
     reset_queue();
@@ -72,16 +72,20 @@ int main(void) {
         char text[32]; snprintf(text, sizeof(text), "backlog %u", i);
         run("SEND", text); receive_sent(); reset_queue();
     }
-    assert(hcount == HISTORY);
     subscribed = 0;
     char resume[100]; snprintf(resume, sizeof(resume), "UX1 0 123 1 RESUME\n");
     command(resume);
-    assert(qcount == HISTORY + 2 && has("GAP") && has("backlog 5") && has("backlog 104"));
+    assert(qcount == 1 && has("STATE") && !has("backlog") && !has("GAP"));
     assert(!has("correct horse battery staple")); reset_queue(); subscribed = 0;
     snprintf(resume, sizeof(resume), "UX1 0 123 %llu RESUME\n", (unsigned long long)event_id);
     command(resume); assert(qcount == 1); reset_queue();
+    subscribed = 0;
+    emit("CHAT", 0, "while disconnected", 1);
+    assert(!qcount);
+    run("RESUME", "");
+    assert(qcount == 1 && has("STATE") && !has("while disconnected"));
     char bad[] = "UX1 invalid\n"; command(bad); assert(peer == -1);
     close(ui[1]); close(net); close(remote); utxt_crypto_clear();
-    puts("Console protocol, UTF-8 limits, encryption, routing, offline rejection and replay passed");
+    puts("Console protocol, UTF-8 limits, encryption, routing, offline rejection and ephemeral delivery passed");
     return 0;
 }

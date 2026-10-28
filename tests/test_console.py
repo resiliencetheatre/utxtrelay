@@ -113,23 +113,25 @@ class ConnectorTest(unittest.TestCase):
         self.a.command('DIRECT', 'missing\nhello')
         self.a.until('NOTICE', contains='target not found')
 
-    def test_history_reconnect_and_gap(self):
+    def test_reconnect_never_replays_messages(self):
         self.a.command('SEND', 'first')
         first = self.b.until('CHAT', contains='first')
         self.b.close()
-        self.a.command('SEND', 'while UI away')
-        self.b = self.reconnect('bob', first[2], first[3])
-        second = self.b.until('CHAT', contains='while UI away')
-        self.assertEqual(second[3], first[3] + 1)
-        self.assertFalse(any(e[0] == 'CHAT' and 'first' in e[4] for e in self.b.events))
-        self.b.close()
+        time.sleep(.15)
         for i in range(105): self.a.command('SEND', f'backlog {i}')
-        self.b = self.reconnect('bob', second[2], second[3])
-        self.b.until('GAP')
-        self.b.until('CHAT', contains='backlog 104')
-        replay = [e for e in self.b.events if e[0] == 'CHAT']
-        self.assertEqual(len(replay), 100)
-        self.assertIn('backlog 5', replay[0][4])
+        self.b = self.reconnect('bob', first[2], first[3])
+        self.b.until('STATE')
+        self.a.command('SEND', 'live after reconnect')
+        self.b.until('CHAT', contains='live after reconnect')
+        chats = [e for e in self.b.events if e[0] == 'CHAT']
+        self.assertEqual(len(chats), 1)
+        self.assertFalse(any(e[0] == 'GAP' for e in self.b.events))
+        self.b.close()
+        self.b = self.reconnect('bob')
+        self.b.until('STATE')
+        self.a.command('SEND', 'fresh UI live message')
+        self.b.until('CHAT', contains='fresh UI live message')
+        self.assertEqual(len([e for e in self.b.events if e[0] == 'CHAT']), 1)
 
     def test_malformed_disconnect_and_restart(self):
         self.a.sock.sendall(b'UX1 invalid\n')

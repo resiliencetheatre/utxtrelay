@@ -18,7 +18,6 @@
 #include <time.h>
 
 #define RECORD 2048
-#define HISTORY 100
 #define QUEUE 128
 static volatile sig_atomic_t stopping;
 static int peer = -1, net = -1, subscribed;
@@ -27,8 +26,8 @@ static uint64_t epoch, event_id, session;
 static uint32_t sequence = 1;
 static double last_rx;
 struct record { size_t len; char data[RECORD]; };
-static struct record history[HISTORY], queue[QUEUE];
-static unsigned hstart, hcount, qstart, qcount;
+static struct record queue[QUEUE];
+static unsigned qstart, qcount;
 static void stop(int sig) { (void)sig; stopping = 1; }
 static double now(void) {
     struct timespec ts;
@@ -38,26 +37,23 @@ static double now(void) {
 static void disconnect_ui(void) {
     if (peer >= 0) close(peer);
     peer = -1; subscribed = 0; qstart = qcount = 0;
+    sodium_memzero(queue, sizeof(queue));
 }
 static void enqueue(const struct record *r) {
     if (peer < 0) return;
     if (qcount == QUEUE) { disconnect_ui(); return; }
     queue[(qstart + qcount++) % QUEUE] = *r;
 }
-static void emit(const char *type, unsigned request, const char *body, int retain) {
+static void emit(const char *type, unsigned request, const char *body, int live_event) {
     struct record r = {0};
     int n = snprintf(r.data, sizeof(r.data), "UX1 %u %llu %llu %s\n%s", request,
                      (unsigned long long)epoch,
-                     (unsigned long long)(retain ? ++event_id : 0), type, body);
+                     (unsigned long long)(live_event ? ++event_id : 0), type, body);
     if (n < 0 || n >= RECORD) return;
     r.len = (size_t)n;
-    if (retain) {
-        unsigned i;
-        if (hcount < HISTORY) i = (hstart + hcount++) % HISTORY;
-        else { i = hstart; hstart = (hstart + 1) % HISTORY; }
-        history[i] = r;
-    }
-    if (!retain || subscribed) enqueue(&r);
+    /* Only transient delivery to the current UI; never retain a replay backlog. */
+    if (!live_event || subscribed) enqueue(&r);
+    sodium_memzero(&r, sizeof(r));
 }
 static int online(void) { return net >= 0 && last_rx > 0 && now() - last_rx < 60; }
 static void state(unsigned request) {
@@ -153,14 +149,6 @@ static void command(char *buf) {
         if (*body || subscribed) { disconnect_ui(); return; }
         subscribed = 1;
         state(request);
-        if (previous_epoch == epoch && previous_event > event_id) previous_event = 0;
-        uint64_t oldest = event_id - hcount + 1;
-        if (previous_epoch == epoch && previous_event + 1 < oldest)
-            emit("GAP", 0, "Some chat history expired while the UI was disconnected", 0);
-        for (unsigned i = 0; i < hcount; ++i) {
-            if (previous_epoch != epoch || oldest + i > previous_event)
-                enqueue(&history[(hstart + i) % HISTORY]);
-        }
         return;
     }
     if (!subscribed || !request || previous_epoch || previous_event) {
@@ -340,12 +328,12 @@ int main(int argc, char **argv) {
             ssize_t n = send(peer, r->data, r->len, MSG_DONTWAIT | MSG_NOSIGNAL);
             if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) break;
             if (n != (ssize_t)r->len) { disconnect_ui(); break; }
+            sodium_memzero(r, sizeof(*r));
             qstart = (qstart + 1) % QUEUE; --qcount;
         }
     }
     send_packet(UTXT_PKT_BYE, "", "", NULL);
     disconnect_ui(); if (net >= 0) close(net);
     close(listener); unlink(path); close(lock); utxt_crypto_clear();
-    sodium_memzero(history, sizeof(history)); sodium_memzero(queue, sizeof(queue));
     return 0;
 }

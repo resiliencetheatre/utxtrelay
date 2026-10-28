@@ -468,11 +468,11 @@ UTXTRELAY_SOCKET=/tmp/my-utxtrelay/console.sock /usr/bin/lvgl-console-launcher
 Use plain text for room chat, `/msg NAME text` for direct messages, `/who` for
 participants, `/secret STRING` or `/secret off` for encryption, and `/status`
 (or `/secret` alone) for state. An accepted send is labelled submitted, not
-delivered. Incoming messages remain available while the UI is detached, up to
-100 retained events. No messages or keys are saved to disk.
+delivered. Incoming messages are delivered live only while the UI is attached;
+there is no retained backlog or replay after reconnecting. No messages or keys are saved to disk.
 
 The API, byte limits, reconnection semantics and service setup are described in
-[CONSOLE-IPC.md](CONSOLE-IPC.md). The Buildroot external tree supplies the local
+[CONSOLE-IPC.md](CONSOLE-IPC.md). The Buildroot external tree supplies a local-source
 `utxtrelay` package and PocketTerm startup services. Configure
 `/etc/default/utxtrelay` on the device; the shipped loopback address is a
 placeholder, and no relay server is automatically started.
@@ -480,6 +480,6 @@ placeholder, and no relay server is automatically started.
 Validation:
 
 ```sh
-make test          # protocol/crypto/replay tests using local socket pairs
+make test          # protocol/crypto/ephemeral-delivery tests using local socket pairs
 make test-network  # real loopback relay + two connectors; needs socket permission
 ```
